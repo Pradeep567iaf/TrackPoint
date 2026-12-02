@@ -1,0 +1,13 @@
+{% extends "base.html" %}
+{% block title %}Sign in{% endblock %}
+{% block content %}
+<section style="max-width: 420px;">
+  <h2>Sign in</h2>
+  <form method="post">
+    {% csrf_token %}
+    {{ form.as_p }}
+    <button type="submit">Sign in</button>
+  </form>
+  <p class="muted">Demo users are created by <code>python manage.py seed_demo</code>.</p>
+</section>
+{% endblock %}

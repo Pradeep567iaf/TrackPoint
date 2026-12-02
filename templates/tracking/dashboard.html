@@ -1,0 +1,101 @@
+{% extends "base.html" %}
+{% block title %}Dashboard{% endblock %}
+{% block content %}
+<p class="muted">{{ asset_count }} asset{{ asset_count|pluralize }} in your zone scope. A reader with no heartbeat for 90 seconds is offline. Assets unseen for the configured window are flagged.</p>
+
+<div class="grid">
+  {% for item in summary %}
+    <article class="card">
+      <div class="muted">{{ item.zone.name }}</div>
+      <div class="count">{{ item.asset_count }}</div>
+      <div class="muted">{{ item.online }}/{{ item.readers }} readers online</div>
+    </article>
+  {% empty %}
+    <article class="card">No zones in your scope.</article>
+  {% endfor %}
+</div>
+
+<section>
+  <h2>Readers</h2>
+  <table>
+    <thead><tr><th>Reader</th><th>Zone</th><th>Status</th><th>Last heartbeat</th></tr></thead>
+    <tbody>
+      {% for reader in readers %}
+        <tr>
+          <td>{{ reader.reader_id }}</td>
+          <td>{{ reader.zone.code }}</td>
+          <td>{% if reader.is_online %}<span class="pill on">online</span>{% else %}<span class="pill off">offline</span>{% endif %}</td>
+          <td>{{ reader.last_heartbeat|default:"never" }}</td>
+        </tr>
+      {% empty %}
+        <tr><td colspan="4">No readers.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</section>
+
+<section>
+  <h2>Unseen assets</h2>
+  <table>
+    <thead><tr><th>Asset</th><th>Tag</th><th>Category</th><th>Last zone</th><th>Last seen</th></tr></thead>
+    <tbody>
+      {% for asset in unseen %}
+        <tr>
+          <td>{{ asset.name }}</td>
+          <td>{{ asset.tag_id }}</td>
+          <td>{{ asset.get_category_display }}</td>
+          <td>{{ asset.last_zone.code|default:"—" }}</td>
+          <td>{{ asset.last_seen_at|default:"never" }}</td>
+        </tr>
+      {% empty %}
+        <tr><td colspan="5">Nothing is past the unseen window.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</section>
+
+<section>
+  <h2>Recent movements</h2>
+  <table>
+    <thead><tr><th>When</th><th>Asset</th><th>From</th><th>To</th></tr></thead>
+    <tbody>
+      {% for movement in movements %}
+        <tr>
+          <td>{{ movement.moved_at }}</td>
+          <td>{{ movement.asset.name }} ({{ movement.asset.tag_id }})</td>
+          <td>{{ movement.from_zone.code }}</td>
+          <td>{{ movement.to_zone.code }}</td>
+        </tr>
+      {% empty %}
+        <tr><td colspan="4">No movements yet. Start the reader simulator to generate some.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</section>
+
+<section>
+  <h2>Daily movement report</h2>
+  {% if is_admin %}
+    <form class="row" method="post" action="{% url 'report_generate' %}">
+      {% csrf_token %}
+      <input type="date" name="date" aria-label="Report date">
+      <button type="submit">Generate report</button>
+      <span class="muted">Leave the date empty to use today. Celery Beat also builds yesterday's report at 00:10.</span>
+    </form>
+  {% endif %}
+  <table>
+    <thead><tr><th>Date</th><th>Rows</th><th></th></tr></thead>
+    <tbody>
+      {% for report in reports %}
+        <tr>
+          <td>{{ report.report_date }}</td>
+          <td>{{ report.row_count }}</td>
+          <td><a href="{% url 'report_download' report.pk %}">Download</a></td>
+        </tr>
+      {% empty %}
+        <tr><td colspan="3">No reports yet.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</section>
+{% endblock %}
