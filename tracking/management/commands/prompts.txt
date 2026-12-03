@@ -1,0 +1,9 @@
+You are a python backend assitant and i want the Viewer role to View dashboard and assets,
+Download reports but no permission to Create/ edit assets, Deactivate / delete assets, Bulk CSV import , Manual check-in/ check-out of an asset, Acknowledge  alerts, Manage readers and zones,
+Manage users and assign roles, Create/ edit roles and permissions and View audit log.
+
+
+you are a python backend developer and 
+I want few permission checks for ZoneManager role . 
+Allowed permission for this roles are - View dashboard and assets of own zones,
+ Manaual check-in/check-out of an assets of own zones, Acknowledge alerts of own zone and permission not allowed for this roles are Create/edit assets, Deactivate / delete assets, Bulk CSV import, Manage readers and zones, Download reports, Manage users and assign roles, Create/ edit roles and permissions and View audit log

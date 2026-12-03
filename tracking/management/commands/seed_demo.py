@@ -1,7 +1,7 @@
 from django.core.management.base import BaseCommand
 from django.utils import timezone
 
-from tracking.models import Asset, Reader, User, Zone
+from tracking.models import Asset, Plant, Reader, User, Zone
 
 ZONES = [
     ("STORES", "Stores"),
@@ -29,11 +29,21 @@ class Command(BaseCommand):
     help = "Create demo zones, readers, assets, and users."
 
     def handle(self, *args, **options):
+        plant, _created = Plant.objects.get_or_create(
+            code="default-plant",
+            defaults={"name": "Default Plant"},
+        )
+        plant.name = "Default Plant"
+        plant.save(update_fields=["name"])
         zones = {}
         for code, name in ZONES:
-            zone, _created = Zone.objects.get_or_create(code=code, defaults={"name": name})
+            zone, _created = Zone.objects.get_or_create(
+                code=code,
+                defaults={"name": name, "plant": plant},
+            )
             zone.name = name
-            zone.save(update_fields=["name"])
+            zone.plant = plant
+            zone.save(update_fields=["name", "plant"])
             zones[code] = zone
 
         for reader_id, code, name in READERS:
@@ -57,23 +67,42 @@ class Command(BaseCommand):
                 },
             )
 
-        self._user("admin", "Admin#12345", User.Role.ADMIN, list(zones.values()), staff=True, superuser=True)
         self._user(
-            "supervisor",
-            "Super#12345",
-            User.Role.SUPERVISOR,
-            [zones["STORES"], zones["ASSEMBLY"]],
+            "superadmin",
+            "SuperAdmin#12345",
+            User.Role.SUPER_ADMIN,
+            list(zones.values()),
+            plant=plant,
             staff=True,
+            superuser=True,
         )
-        self._user("operator", "Oper#12345", User.Role.OPERATOR, [zones["SHIPPING"]])
+        self._user(
+            "plantadmin",
+            "PlantAdmin#12345",
+            User.Role.PLANT_ADMIN,
+            list(zones.values()),
+            plant=plant,
+        )
+        self._user(
+            "zonemanager",
+            "ZoneManager#12345",
+            User.Role.ZONE_MANAGER,
+            [zones["STORES"], zones["ASSEMBLY"]],
+            plant=plant,
+        )
+        self._user("operator", "Oper#12345", User.Role.OPERATOR, [zones["SHIPPING"]], plant=plant)
+        self._user("viewer", "Viewer#12345", User.Role.VIEWER, list(zones.values()), plant=plant)
         self.stdout.write(self.style.SUCCESS("Demo data ready."))
-        self.stdout.write("admin / Admin#12345       all zones")
-        self.stdout.write("supervisor / Super#12345  STORES + ASSEMBLY, can edit assets")
-        self.stdout.write("operator / Oper#12345     SHIPPING, read-only")
+        self.stdout.write("superadmin / SuperAdmin#12345   plant-wide, full access")
+        self.stdout.write("plantadmin / PlantAdmin#12345   assigned plant, full plant access")
+        self.stdout.write("zonemanager / ZoneManager#12345 STORES + ASSEMBLY, create/edit and manual asset actions")
+        self.stdout.write("operator / Oper#12345           SHIPPING, check-in/out and alert acknowledgment")
+        self.stdout.write("viewer / Viewer#12345           all zones, read-only")
 
-    def _user(self, username, password, role, zone_list, staff=False, superuser=False):
+    def _user(self, username, password, role, zone_list, plant, staff=False, superuser=False):
         user, _created = User.objects.get_or_create(username=username)
         user.role = role
+        user.plant = plant
         user.is_staff = staff
         user.is_superuser = superuser
         user.set_password(password)

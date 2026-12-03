@@ -7,12 +7,13 @@ from io import BytesIO, StringIO
 from django.conf import settings
 from django.core.files.base import ContentFile
 from django.db import transaction
-from django.db.models import Q
+from django.db.models import F, Q
 from django.utils import timezone
 from django.utils.dateparse import parse_date
 from openpyxl import Workbook
 
 from tracking.models import Asset, Movement, MovementReport, Reader, ScanEvent
+from tracking.realtime import notify_dashboard_update
 
 logger = logging.getLogger("tracking")
 _db_lock = threading.Lock()
@@ -53,7 +54,7 @@ def ingest_scan(*, reader_id, tag_id, rssi, ts):
                 logger.info("duplicate scan ignored %s at %s", tag_id, reader_id)
                 return {"status": "duplicate"}
 
-            asset = Asset.objects.filter(tag_id=tag_id).first()
+            asset = Asset.objects.filter(tag_id=tag_id, is_active=True).first()
             event = ScanEvent.objects.create(
                 reader=reader,
                 asset=asset,
@@ -81,7 +82,20 @@ def ingest_scan(*, reader_id, tag_id, rssi, ts):
                 asset.last_zone = reader.zone
                 asset.last_seen_at = ts
                 asset.unseen_alert = False
-                asset.save(update_fields=["last_zone", "last_seen_at", "unseen_alert"])
+                asset.alert_acknowledged_at = None
+                asset.is_checked_out = False
+                asset.checked_out_from_zone = None
+                asset.save(
+                    update_fields=[
+                        "last_zone",
+                        "last_seen_at",
+                        "unseen_alert",
+                        "alert_acknowledged_at",
+                        "is_checked_out",
+                        "checked_out_from_zone",
+                    ]
+                )
+            transaction.on_commit(notify_dashboard_update)
             return {
                 "status": "created",
                 "event_id": event.id,
@@ -96,26 +110,42 @@ def ingest_heartbeat(*, reader_id, ts=None):
     if not updated:
         logger.warning("heartbeat ignored, unknown reader %s", reader_id)
         return {"status": "unknown_reader"}
+    notify_dashboard_update()
     return {"status": "ok"}
 
 
 def mark_offline_readers():
     cutoff = timezone.now() - timedelta(seconds=settings.HEARTBEAT_TIMEOUT_SECONDS)
     with _db_lock:
-        offline = Reader.objects.filter(Q(last_heartbeat__isnull=True) | Q(last_heartbeat__lt=cutoff)).update(
-            is_online=False
+        offline = Reader.objects.filter(
+            Q(last_heartbeat__isnull=True) | Q(last_heartbeat__lt=cutoff),
+            is_online=True,
+        ).update(is_online=False)
+        online = Reader.objects.filter(last_heartbeat__gte=cutoff, is_online=False).update(
+            is_online=True
         )
-        Reader.objects.filter(last_heartbeat__gte=cutoff).update(is_online=True)
+    if offline or online:
+        notify_dashboard_update()
     return offline
 
 
 def flag_unseen_assets():
     cutoff = timezone.now() - timedelta(minutes=settings.UNSEEN_THRESHOLD_MINUTES)
     with _db_lock:
-        unseen = Asset.objects.filter(Q(last_seen_at__isnull=True) | Q(last_seen_at__lt=cutoff)).update(
-            unseen_alert=True
-        )
-        Asset.objects.filter(last_seen_at__gte=cutoff).update(unseen_alert=False)
+        unseen = Asset.objects.filter(
+            Q(last_seen_at__isnull=True) | Q(last_seen_at__lt=cutoff),
+            unseen_alert=False,
+            is_active=True,
+            is_checked_out=False,
+        ).filter(
+            Q(alert_acknowledged_at__isnull=True)
+            | Q(last_seen_at__gt=F("alert_acknowledged_at"))
+        ).update(unseen_alert=True)
+        cleared = Asset.objects.filter(unseen_alert=True, is_active=True).filter(
+            Q(is_checked_out=True) | Q(last_seen_at__gte=cutoff)
+        ).update(unseen_alert=False)
+    if unseen or cleared:
+        notify_dashboard_update()
     return unseen
 
 

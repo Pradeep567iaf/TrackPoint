@@ -3,13 +3,58 @@ from django.contrib.auth.models import AbstractUser
 from django.db import models
 
 
+class Plant(models.Model):
+    name = models.CharField(max_length=100)
+    code = models.SlugField(max_length=50, unique=True)
+
+    class Meta:
+        ordering = ["name"]
+
+    def __str__(self):
+        return self.name
+
+
+class PlantRole(models.Model):
+    plant = models.ForeignKey(Plant, on_delete=models.CASCADE, related_name="roles")
+    name = models.CharField(max_length=80)
+    permissions = models.JSONField(default=list)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["name"]
+        constraints = [
+            models.UniqueConstraint(fields=["plant", "name"], name="unique_role_name_per_plant")
+        ]
+
+    def __str__(self):
+        return f"{self.name} ({self.plant.code})"
+
+
 class User(AbstractUser):
     class Role(models.TextChoices):
-        ADMIN = "ADMIN", "Admin"
-        SUPERVISOR = "SUPERVISOR", "Supervisor"
+        SUPER_ADMIN = "SUPER_ADMIN", "Super Admin"
+        PLANT_ADMIN = "PLANT_ADMIN", "Plant Admin"
+        ZONE_MANAGER = "ZONE_MANAGER", "Zone Manager"
         OPERATOR = "OPERATOR", "Operator"
+        VIEWER = "VIEWER", "Viewer"
+        CUSTOM = "CUSTOM", "Custom role"
 
     role = models.CharField(max_length=20, choices=Role.choices, default=Role.OPERATOR)
+    plant = models.ForeignKey(
+        Plant,
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name="users",
+    )
+    custom_role = models.ForeignKey(
+        PlantRole,
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name="users",
+    )
     zones = models.ManyToManyField("Zone", blank=True, related_name="users")
 
     def __str__(self):
@@ -19,6 +64,7 @@ class User(AbstractUser):
 class Zone(models.Model):
     name = models.CharField(max_length=80)
     code = models.SlugField(max_length=40, unique=True)
+    plant = models.ForeignKey(Plant, on_delete=models.PROTECT, related_name="zones")
 
     class Meta:
         ordering = ["name"]
@@ -66,6 +112,16 @@ class Asset(models.Model):
     )
     last_seen_at = models.DateTimeField(null=True, blank=True)
     unseen_alert = models.BooleanField(default=False)
+    alert_acknowledged_at = models.DateTimeField(null=True, blank=True)
+    is_checked_out = models.BooleanField(default=False)
+    checked_out_from_zone = models.ForeignKey(
+        Zone,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="checked_out_assets",
+    )
+    is_active = models.BooleanField(default=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -74,6 +130,67 @@ class Asset(models.Model):
 
     def __str__(self):
         return f"{self.name} [{self.tag_id}]"
+
+
+class AssetAction(models.Model):
+    class Type(models.TextChoices):
+        CHECK_IN = "CHECK_IN", "Check-in"
+        CHECK_OUT = "CHECK_OUT", "Check-out"
+        ALERT_ACKNOWLEDGED = "ALERT_ACKNOWLEDGED", "Alert acknowledged"
+
+    asset = models.ForeignKey(Asset, on_delete=models.CASCADE, related_name="actions")
+    action = models.CharField(max_length=24, choices=Type.choices)
+    zone = models.ForeignKey(Zone, null=True, blank=True, on_delete=models.SET_NULL)
+    actor = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="asset_actions",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"{self.asset.tag_id}: {self.get_action_display()}"
+
+
+class AuditLog(models.Model):
+    plant = models.ForeignKey(
+        Plant,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="audit_logs",
+    )
+    zone = models.ForeignKey(
+        Zone,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="audit_logs",
+    )
+    actor = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="audit_logs",
+    )
+    action = models.CharField(max_length=80)
+    object_type = models.CharField(max_length=100)
+    object_id = models.CharField(max_length=64)
+    details = models.JSONField(default=dict, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        indexes = [models.Index(fields=["plant", "created_at"])]
+
+    def __str__(self):
+        return f"{self.action}: {self.object_type} {self.object_id}"
 
 
 class ScanEvent(models.Model):
