@@ -78,21 +78,31 @@ ROLE_CAPABILITIES = {
     ),
 }
 
+CUSTOM_ROLE_CAPABILITIES = PLANT_ADMIN_CAPABILITIES - {
+    "audit.view",
+    "plants.view",
+    "users.manage",
+}
+
 
 def user_can(user, capability):
     if not user or not user.is_authenticated:
         return False
-    if is_super_admin(user):
-        return capability in SUPER_ADMIN_CAPABILITIES
-    if is_plant_admin(user):
-        return capability in PLANT_ADMIN_CAPABILITIES
-    if capability not in PLANT_ADMIN_CAPABILITIES:
+    if getattr(user, "must_reset_password", False):
         return False
+    return capability in permissions_for(user)
+
+
+def permissions_for(user):
+    if not user or not user.is_authenticated:
+        return frozenset()
+    if is_super_admin(user):
+        return SUPER_ADMIN_CAPABILITIES
+    if is_plant_admin(user):
+        return PLANT_ADMIN_CAPABILITIES
     if user.role == user.Role.CUSTOM:
         custom_role = user.custom_role
-        return bool(
-            custom_role
-            and custom_role.plant_id == user.plant_id
-            and capability in custom_role.permissions
-        )
-    return capability in ROLE_CAPABILITIES.get(user.role, ())
+        if not custom_role or custom_role.plant_id != user.plant_id:
+            return frozenset()
+        return frozenset(custom_role.permissions) & CUSTOM_ROLE_CAPABILITIES
+    return ROLE_CAPABILITIES.get(user.role, frozenset())

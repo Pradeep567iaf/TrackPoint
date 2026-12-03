@@ -55,6 +55,7 @@ def ingest_scan(*, reader_id, tag_id, rssi, ts):
                 return {"status": "duplicate"}
 
             asset = Asset.objects.filter(tag_id=tag_id, is_active=True).first()
+            previous_zone_id = asset.last_zone_id if asset is not None else None
             event = ScanEvent.objects.create(
                 reader=reader,
                 asset=asset,
@@ -95,7 +96,11 @@ def ingest_scan(*, reader_id, tag_id, rssi, ts):
                         "checked_out_from_zone",
                     ]
                 )
-            transaction.on_commit(notify_dashboard_update)
+            transaction.on_commit(
+                lambda: notify_dashboard_update(
+                    zone_ids={reader.zone_id, previous_zone_id}
+                )
+            )
             return {
                 "status": "created",
                 "event_id": event.id,
@@ -106,33 +111,36 @@ def ingest_scan(*, reader_id, tag_id, rssi, ts):
 def ingest_heartbeat(*, reader_id, ts=None):
     ts = parse_ts(ts)
     with _db_lock:
+        zone_id = Reader.objects.filter(reader_id=reader_id).values_list("zone_id", flat=True).first()
         updated = Reader.objects.filter(reader_id=reader_id).update(last_heartbeat=ts, is_online=True)
     if not updated:
         logger.warning("heartbeat ignored, unknown reader %s", reader_id)
         return {"status": "unknown_reader"}
-    notify_dashboard_update()
+    notify_dashboard_update(zone_ids={zone_id})
     return {"status": "ok"}
 
 
 def mark_offline_readers():
     cutoff = timezone.now() - timedelta(seconds=settings.HEARTBEAT_TIMEOUT_SECONDS)
     with _db_lock:
-        offline = Reader.objects.filter(
+        offline_query = Reader.objects.filter(
             Q(last_heartbeat__isnull=True) | Q(last_heartbeat__lt=cutoff),
             is_online=True,
-        ).update(is_online=False)
-        online = Reader.objects.filter(last_heartbeat__gte=cutoff, is_online=False).update(
-            is_online=True
         )
+        online_query = Reader.objects.filter(last_heartbeat__gte=cutoff, is_online=False)
+        zone_ids = set(offline_query.values_list("zone_id", flat=True))
+        zone_ids.update(online_query.values_list("zone_id", flat=True))
+        offline = offline_query.update(is_online=False)
+        online = online_query.update(is_online=True)
     if offline or online:
-        notify_dashboard_update()
+        notify_dashboard_update(zone_ids=zone_ids)
     return offline
 
 
 def flag_unseen_assets():
     cutoff = timezone.now() - timedelta(minutes=settings.UNSEEN_THRESHOLD_MINUTES)
     with _db_lock:
-        unseen = Asset.objects.filter(
+        unseen_query = Asset.objects.filter(
             Q(last_seen_at__isnull=True) | Q(last_seen_at__lt=cutoff),
             unseen_alert=False,
             is_active=True,
@@ -140,12 +148,20 @@ def flag_unseen_assets():
         ).filter(
             Q(alert_acknowledged_at__isnull=True)
             | Q(last_seen_at__gt=F("alert_acknowledged_at"))
-        ).update(unseen_alert=True)
-        cleared = Asset.objects.filter(unseen_alert=True, is_active=True).filter(
+        )
+        cleared_query = Asset.objects.filter(unseen_alert=True, is_active=True).filter(
             Q(is_checked_out=True) | Q(last_seen_at__gte=cutoff)
-        ).update(unseen_alert=False)
+        )
+        zone_ids = set(unseen_query.values_list("last_zone_id", flat=True))
+        for last_zone_id, checked_out_zone_id in cleared_query.values_list(
+            "last_zone_id", "checked_out_from_zone_id"
+        ):
+            zone_ids.update((last_zone_id, checked_out_zone_id))
+        zone_ids.discard(None)
+        unseen = unseen_query.update(unseen_alert=True)
+        cleared = cleared_query.update(unseen_alert=False)
     if unseen or cleared:
-        notify_dashboard_update()
+        notify_dashboard_update(zone_ids=zone_ids)
     return unseen
 
 

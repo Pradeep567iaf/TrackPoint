@@ -7,12 +7,17 @@ from django.db import transaction
 from django.db.models import Count, Q
 from django.http import FileResponse, HttpResponse
 from django.utils import timezone
+from django.contrib.auth import update_session_auth_hash
+from django.contrib.auth.hashers import check_password
 from rest_framework import mixins, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.exceptions import ValidationError
 from rest_framework.parsers import FormParser, MultiPartParser
+from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
+from rest_framework.views import APIView
 
+from tracking.auditing import record_audit, snapshot_object
 from tracking.models import (
     Asset,
     AssetAction,
@@ -33,6 +38,7 @@ from tracking.permissions import (
     CanImportAssets,
     CanManageRoles,
     CanManageUsers,
+    CanViewAlerts,
     CanViewAuditLog,
     CanViewReports,
     CanViewRoles,
@@ -48,6 +54,7 @@ from tracking.serializers import (
     AuditLogSerializer,
     MovementReportSerializer,
     MovementSerializer,
+    PasswordChangeSerializer,
     PlantRoleSerializer,
     ReaderManagementSerializer,
     ReaderSerializer,
@@ -59,17 +66,11 @@ from tracking.serializers import (
 from tracking.services import build_daily_report, report_csv
 
 
-def record_audit(request, action, obj, zone=None, details=None):
-    zone = zone or getattr(obj, "zone", None) or getattr(obj, "last_zone", None)
-    plant = getattr(obj, "plant", None) or (zone.plant if zone else None)
-    AuditLog.objects.create(
-        plant=plant or getattr(request.user, "plant", None),
-        zone=zone,
-        actor=request.user,
-        action=action,
-        object_type=obj.__class__.__name__,
-        object_id=str(obj.pk),
-        details=details or {},
+def notify_on_commit(zone_ids=(), plant_ids=()):
+    zones = {zone_id for zone_id in zone_ids if zone_id is not None}
+    plants = {plant_id for plant_id in plant_ids if plant_id is not None}
+    transaction.on_commit(
+        lambda: notify_dashboard_update(zone_ids=zones, plant_ids=plants)
     )
 
 
@@ -125,11 +126,12 @@ class AssetViewSet(viewsets.ModelViewSet):
     def perform_create(self, serializer):
         self._validate_asset_zone(serializer)
         asset = serializer.save()
-        record_audit(self.request, "asset.created", asset)
-        transaction.on_commit(notify_dashboard_update)
+        record_audit(request=self.request, action="asset.created", obj=asset, before=None)
+        notify_on_commit((asset.last_zone_id, asset.checked_out_from_zone_id))
 
     def perform_update(self, serializer):
         self._validate_asset_zone(serializer)
+        before = snapshot_object(serializer.instance)
         previous_zone = serializer.instance.last_zone
         with transaction.atomic():
             asset = serializer.save()
@@ -144,13 +146,21 @@ class AssetViewSet(viewsets.ModelViewSet):
                     to_zone=asset.last_zone,
                     moved_at=timezone.now(),
                 )
-            record_audit(self.request, "asset.updated", asset)
-            transaction.on_commit(notify_dashboard_update)
+            record_audit(request=self.request, action="asset.updated", obj=asset, before=before)
+            notify_on_commit(
+                (previous_zone.pk if previous_zone else None, asset.last_zone_id, asset.checked_out_from_zone_id)
+            )
 
     def perform_destroy(self, instance):
-        record_audit(self.request, "asset.deleted", instance)
+        record_audit(
+            request=self.request,
+            action="asset.deleted",
+            obj=instance,
+            before=snapshot_object(instance),
+            after=None,
+        )
         super().perform_destroy(instance)
-        transaction.on_commit(notify_dashboard_update)
+        notify_on_commit((instance.last_zone_id, instance.checked_out_from_zone_id))
 
     @action(
         detail=True,
@@ -168,6 +178,7 @@ class AssetViewSet(viewsets.ModelViewSet):
 
         now = timezone.now()
         with transaction.atomic():
+            before = snapshot_object(asset)
             previous_zone = asset.last_zone
             if previous_zone and previous_zone.pk != zone.pk:
                 Movement.objects.create(
@@ -199,8 +210,16 @@ class AssetViewSet(viewsets.ModelViewSet):
                 zone=zone,
                 actor=request.user,
             )
-            record_audit(request, "asset.checked_in", asset, zone=zone)
-            transaction.on_commit(notify_dashboard_update)
+            record_audit(
+                request=request,
+                action="asset.checked_in",
+                obj=asset,
+                zone=zone,
+                before=before,
+            )
+            notify_on_commit(
+                (previous_zone.pk if previous_zone else None, zone.pk, asset.checked_out_from_zone_id)
+            )
         return Response(AssetSerializer(asset).data)
 
     @action(
@@ -217,6 +236,7 @@ class AssetViewSet(viewsets.ModelViewSet):
         now = timezone.now()
         checkout_zone = asset.last_zone
         with transaction.atomic():
+            before = snapshot_object(asset)
             asset.last_zone = None
             asset.last_seen_at = now
             asset.unseen_alert = False
@@ -240,8 +260,14 @@ class AssetViewSet(viewsets.ModelViewSet):
                 zone=checkout_zone,
                 actor=request.user,
             )
-            record_audit(request, "asset.checked_out", asset, zone=checkout_zone)
-            transaction.on_commit(notify_dashboard_update)
+            record_audit(
+                request=request,
+                action="asset.checked_out",
+                obj=asset,
+                zone=checkout_zone,
+                before=before,
+            )
+            notify_on_commit((checkout_zone.pk,))
         return Response(AssetSerializer(asset).data)
 
     @action(
@@ -257,6 +283,7 @@ class AssetViewSet(viewsets.ModelViewSet):
 
         now = timezone.now()
         with transaction.atomic():
+            before = snapshot_object(asset)
             asset.unseen_alert = False
             asset.alert_acknowledged_at = now
             asset.save(update_fields=["unseen_alert", "alert_acknowledged_at", "updated_at"])
@@ -266,8 +293,13 @@ class AssetViewSet(viewsets.ModelViewSet):
                 zone=asset.last_zone,
                 actor=request.user,
             )
-            record_audit(request, "alert.acknowledged", asset)
-            transaction.on_commit(notify_dashboard_update)
+            record_audit(
+                request=request,
+                action="alert.acknowledged",
+                obj=asset,
+                before=before,
+            )
+            notify_on_commit((asset.last_zone_id, asset.checked_out_from_zone_id))
         return Response(AssetSerializer(asset).data)
 
     @action(
@@ -353,8 +385,14 @@ class AssetViewSet(viewsets.ModelViewSet):
         with transaction.atomic():
             assets = [serializer.save() for serializer in serializers]
             for asset in assets:
-                record_audit(request, "asset.imported", asset)
-            transaction.on_commit(notify_dashboard_update)
+                record_audit(request=request, action="asset.imported", obj=asset, before=None)
+            notify_on_commit(
+                zone_ids=(
+                    zone_id
+                    for asset in assets
+                    for zone_id in (asset.last_zone_id, asset.checked_out_from_zone_id)
+                )
+            )
         return Response(
             {"created": len(assets), "assets": AssetSerializer(assets, many=True).data},
             status=status.HTTP_201_CREATED,
@@ -363,16 +401,20 @@ class AssetViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"], permission_classes=[CanDeactivateAssets])
     def deactivate(self, request, pk=None):
         asset = self.get_object()
+        before = snapshot_object(asset)
         asset.is_active = False
         asset.save(update_fields=["is_active", "updated_at"])
-        record_audit(request, "asset.deactivated", asset)
-        transaction.on_commit(notify_dashboard_update)
+        record_audit(request=request, action="asset.deactivated", obj=asset, before=before)
+        notify_on_commit((asset.last_zone_id, asset.checked_out_from_zone_id))
         return Response(AssetSerializer(asset).data)
 
     @action(detail=True, methods=["get"])
     def movements(self, request, pk=None):
         asset = self.get_object()
         queryset = asset.movements.select_related("asset", "from_zone", "to_zone").order_by("-moved_at")
+        if not is_super_admin(request.user):
+            scope = zones_for(request.user)
+            queryset = queryset.filter(Q(from_zone__in=scope) | Q(to_zone__in=scope))
         page = self.paginate_queryset(queryset)
         serializer = MovementSerializer(page if page is not None else queryset, many=True)
         if page is not None:
@@ -395,15 +437,28 @@ class ZoneViewSet(viewsets.ModelViewSet):
 
     def perform_create(self, serializer):
         zone = serializer.save()
-        record_audit(self.request, "zone.created", zone)
+        record_audit(request=self.request, action="zone.created", obj=zone, zone=zone, before=None)
+        notify_on_commit((zone.pk,), (zone.plant_id,))
 
     def perform_update(self, serializer):
+        before = snapshot_object(serializer.instance)
         zone = serializer.save()
-        record_audit(self.request, "zone.updated", zone)
+        record_audit(request=self.request, action="zone.updated", obj=zone, zone=zone, before=before)
+        notify_on_commit((zone.pk,), (before["plant"], zone.plant_id))
 
     def perform_destroy(self, instance):
-        record_audit(self.request, "zone.deleted", instance)
+        record_audit(
+            request=self.request,
+            action="zone.deleted",
+            obj=instance,
+            zone=instance,
+            before=snapshot_object(instance),
+            after=None,
+        )
+        old_plant_id = instance.plant_id
+        zone_id = instance.pk
         super().perform_destroy(instance)
+        notify_on_commit((zone_id,), (old_plant_id,))
 
     @action(detail=False, methods=["get"])
     def summary(self, request):
@@ -432,6 +487,14 @@ class ZoneViewSet(viewsets.ModelViewSet):
         return Response(payload)
 
 
+class AlertViewSet(mixins.ListModelMixin, viewsets.GenericViewSet):
+    serializer_class = AssetSerializer
+    permission_classes = [CanViewAlerts]
+
+    def get_queryset(self):
+        return visible_assets(self.request.user).filter(unseen_alert=True, is_active=True)
+
+
 class ReaderViewSet(viewsets.ModelViewSet):
     serializer_class = ReaderSerializer
     lookup_field = "reader_id"
@@ -456,15 +519,26 @@ class ReaderViewSet(viewsets.ModelViewSet):
 
     def perform_create(self, serializer):
         reader = serializer.save()
-        record_audit(self.request, "reader.created", reader)
+        record_audit(request=self.request, action="reader.created", obj=reader, before=None)
+        notify_on_commit((reader.zone_id,))
 
     def perform_update(self, serializer):
+        before = snapshot_object(serializer.instance)
         reader = serializer.save()
-        record_audit(self.request, "reader.updated", reader)
+        record_audit(request=self.request, action="reader.updated", obj=reader, before=before)
+        notify_on_commit((before["zone"], reader.zone_id))
 
     def perform_destroy(self, instance):
-        record_audit(self.request, "reader.deleted", instance)
+        record_audit(
+            request=self.request,
+            action="reader.deleted",
+            obj=instance,
+            before=snapshot_object(instance),
+            after=None,
+        )
+        zone_id = instance.zone_id
         super().perform_destroy(instance)
+        notify_on_commit((zone_id,))
 
 
 class MovementReportViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, viewsets.GenericViewSet):
@@ -517,16 +591,57 @@ class UserViewSet(viewsets.ModelViewSet):
 
     def perform_create(self, serializer):
         user = serializer.save()
-        record_audit(self.request, "user.created", user)
+        record_audit(request=self.request, action="user.created", obj=user, before=None)
 
     def perform_update(self, serializer):
+        before = snapshot_object(serializer.instance)
         user = serializer.save()
-        record_audit(self.request, "user.updated", user)
+        if before["role"] != user.role or before["custom_role"] != user.custom_role_id:
+            action = "user.role_changed"
+        elif before["custom_role_permissions"] != list(user.custom_role.permissions if user.custom_role_id else []):
+            action = "user.permissions_changed"
+        elif before["zones"] != list(user.zones.order_by("code").values_list("code", flat=True)):
+            action = "user.zone_assignments_changed"
+        else:
+            action = "user.updated"
+        record_audit(request=self.request, action=action, obj=user, before=before)
 
     def perform_destroy(self, instance):
-        record_audit(self.request, "user.deleted", instance)
+        record_audit(
+            request=self.request,
+            action="user.deleted",
+            obj=instance,
+            before=snapshot_object(instance),
+            after=None,
+        )
         super().perform_destroy(instance)
 
+    @action(detail=True, methods=["post"], url_path="force-password-reset")
+    def force_password_reset(self, request, pk=None):
+        user = self.get_object()
+        before = snapshot_object(user)
+        user.must_reset_password = True
+        user.save(update_fields=["must_reset_password"])
+        record_audit(
+            request=request,
+            action="user.password_reset_required",
+            obj=user,
+            before=before,
+        )
+        return Response(UserManagementSerializer(user).data)
+
+    @action(detail=True, methods=["post"])
+    def unlock(self, request, pk=None):
+        user = self.get_object()
+        if not user.is_locked:
+            raise ValidationError({"detail": "This account is not locked."})
+        before = snapshot_object(user)
+        user.is_locked = False
+        user.failed_login_attempts = 0
+        user.is_active = True
+        user.save(update_fields=["is_locked", "failed_login_attempts", "is_active"])
+        record_audit(request=request, action="user.unlocked", obj=user, before=before)
+        return Response(UserManagementSerializer(user).data)
 
 class PlantRoleViewSet(viewsets.ModelViewSet):
     serializer_class = PlantRoleSerializer
@@ -546,22 +661,45 @@ class PlantRoleViewSet(viewsets.ModelViewSet):
 
     def perform_create(self, serializer):
         role = serializer.save()
-        record_audit(self.request, "role.created", role)
+        record_audit(request=self.request, action="role.created", obj=role, before=None)
 
     def perform_update(self, serializer):
+        before = snapshot_object(serializer.instance)
         role = serializer.save()
-        record_audit(self.request, "role.updated", role)
+        permissions_changed = before["permissions"] != role.permissions
+        record_audit(
+            request=self.request,
+            action="role.permissions_changed" if permissions_changed else "role.updated",
+            obj=role,
+            before=before,
+        )
 
     def perform_destroy(self, instance):
         if instance.users.exists():
             raise ValidationError({"detail": "Remove this role from users before deleting it."})
-        record_audit(self.request, "role.deleted", instance)
+        record_audit(
+            request=self.request,
+            action="role.deleted",
+            obj=instance,
+            before=snapshot_object(instance),
+            after=None,
+        )
         super().perform_destroy(instance)
+
+
+class AuditLogFilter(django_filters.FilterSet):
+    created_after = django_filters.DateFilter(field_name="created_at", lookup_expr="date__gte")
+    created_before = django_filters.DateFilter(field_name="created_at", lookup_expr="date__lte")
+
+    class Meta:
+        model = AuditLog
+        fields = ["action", "object_type", "actor__username", "zone__code"]
 
 
 class AuditLogViewSet(viewsets.ReadOnlyModelViewSet):
     serializer_class = AuditLogSerializer
     permission_classes = [CanViewAuditLog]
+    filterset_class = AuditLogFilter
 
     def get_queryset(self):
         queryset = AuditLog.objects.select_related("plant", "zone", "actor")
@@ -572,6 +710,33 @@ class AuditLogViewSet(viewsets.ReadOnlyModelViewSet):
 
 class MeView(mixins.RetrieveModelMixin, viewsets.GenericViewSet):
     serializer_class = UserSerializer
+    permission_classes = [IsAuthenticated]
 
     def list(self, request):
         return Response(UserSerializer(request.user).data)
+
+
+class PasswordChangeView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        serializer = PasswordChangeSerializer(data=request.data, context={"request": request})
+        serializer.is_valid(raise_exception=True)
+        user = request.user
+        if not user.must_reset_password and not check_password(
+            serializer.validated_data.get("current_password", ""),
+            user.password,
+        ):
+            raise ValidationError({"current_password": "Current password is incorrect."})
+        before = snapshot_object(user)
+        user.set_password(serializer.validated_data["new_password"])
+        user.must_reset_password = False
+        user.save(update_fields=["password", "must_reset_password"])
+        update_session_auth_hash(request, user)
+        record_audit(
+            request=request,
+            action="user.password_changed",
+            obj=user,
+            before=before,
+        )
+        return Response(UserSerializer(user).data)

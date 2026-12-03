@@ -42,6 +42,26 @@ function readCookie(name) {
     .join("=");
 }
 
+const viewPermissions = {
+  overview: "dashboard.view",
+  assets: "assets.view",
+  readers: "readers.view",
+  alerts: "alerts.view",
+  reports: "reports.view",
+  users: "users.manage",
+  roles: "roles.manage",
+  audit: "audit.view",
+};
+
+function viewFromHash() {
+  const requested = window.location.hash.replace(/^#\/?/, "");
+  return requested || "overview";
+}
+
+function AccessDenied() {
+  return <section className="panel access-denied" role="alert"><p className="eyebrow">ACCESS CONTROL</p><h1>Access denied</h1><p className="muted">Your account does not have permission to view this page.</p></section>;
+}
+
 function App() {
   const [user, setUser] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -55,6 +75,7 @@ function App() {
 
   if (loading) return <main className="centered">Loading your workspace…</main>;
   if (!user) return <Login onLogin={setUser} />;
+  if (user.must_reset_password) return <PasswordReset onComplete={setUser} />;
   return <Workspace user={user} onLogout={() => setUser(null)} />;
 }
 
@@ -104,31 +125,93 @@ function Login({ onLogin }) {
   );
 }
 
+function PasswordReset({ onComplete }) {
+  const [currentPassword, setCurrentPassword] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  async function submit(event) {
+    event.preventDefault();
+    setError("");
+    setBusy(true);
+    try {
+      const user = await api("/me/password/", {
+        method: "POST",
+        body: JSON.stringify({ current_password: currentPassword, new_password: newPassword }),
+      });
+      onComplete(user);
+    } catch (requestError) {
+      setError(requestError.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <main className="login-shell">
+      <form className="login-card" onSubmit={submit}>
+        <p className="eyebrow">ACCOUNT SECURITY</p>
+        <h1>Reset your password</h1>
+        <p className="muted">An administrator has required a password change before you continue.</p>
+        {error && <div className="notice error" role="alert">{error}</div>}
+        <label>Current password<input autoComplete="current-password" type="password" value={currentPassword} onChange={(event) => setCurrentPassword(event.target.value)} /></label>
+        <label>New password<input required autoComplete="new-password" type="password" value={newPassword} onChange={(event) => setNewPassword(event.target.value)} /></label>
+        <button className="primary full-width" disabled={busy}>{busy ? "Updating…" : "Update password"}</button>
+      </form>
+    </main>
+  );
+}
+
 function Workspace({ user, onLogout }) {
-  const [view, setView] = useState("overview");
+  const [view, setView] = useState(viewFromHash);
   const [selectedAsset, setSelectedAsset] = useState(null);
   const [snapshot, setSnapshot] = useState({ zones: [], readers: [], alerts: [], reports: [] });
   const [connection, setConnection] = useState("connecting");
   const [error, setError] = useState("");
   const [refreshKey, setRefreshKey] = useState(0);
-  const isAdmin = user.role === "SUPER_ADMIN" || user.role === "PLANT_ADMIN";
-  const canManageAccess = isAdmin;
-  const canManageRoles = user.role === "SUPER_ADMIN";
-  const isZoneManager = user.role === "ZONE_MANAGER";
-  const canEdit = isAdmin || isZoneManager;
-  const isOperator = user.role === "OPERATOR";
-  const canOperateAssets = canEdit || isOperator || isZoneManager;
+  const hasPermission = useCallback(
+    (permission) => (user.permissions || []).includes(permission),
+    [user.permissions],
+  );
+  const canManageAccess = hasPermission("users.manage");
+  const canManageRoles = hasPermission("roles.manage");
+  const canEdit = hasPermission("assets.edit");
+  const canCreate = hasPermission("assets.create");
+  const canCheckIn = hasPermission("assets.check_in");
+  const canCheckOut = hasPermission("assets.check_out");
+  const canAcknowledgeAlerts = hasPermission("alerts.acknowledge");
+  const availableZones = Array.from(
+    new Map([...(user.zones || []), ...snapshot.zones].map((zone) => [zone.id, zone])).values(),
+  );
+
+  useEffect(() => {
+    const updateView = () => setView(viewFromHash());
+    window.addEventListener("popstate", updateView);
+    window.addEventListener("hashchange", updateView);
+    return () => {
+      window.removeEventListener("popstate", updateView);
+      window.removeEventListener("hashchange", updateView);
+    };
+  }, []);
+
+  function navigateTo(nextView) {
+    setView(nextView);
+    if (window.location.hash !== `#/${nextView}`) {
+      window.history.pushState(null, "", `#/${nextView}`);
+    }
+  }
 
   const refresh = useCallback(async () => {
     try {
       const [zones, readers, alerts, reports] = await Promise.all([
-        api("/zones/summary/"),
-        api("/readers/"),
-        api("/assets/?unseen_alert=true&page_size=100"),
-        api("/reports/"),
+        hasPermission("zones.view") ? api("/zones/summary/") : [],
+        hasPermission("readers.view") ? api("/readers/") : [],
+        hasPermission("alerts.view") ? api("/alerts/") : [],
+        hasPermission("reports.view") ? api("/reports/") : [],
       ]);
       setSnapshot({
-        zones,
+        zones: zones.results || zones,
         readers: readers.results || readers,
         alerts: alerts.results || alerts,
         reports: reports.results || reports,
@@ -137,14 +220,14 @@ function Workspace({ user, onLogout }) {
     } catch (requestError) {
       setError(requestError.message);
     }
-  }, []);
+  }, [hasPermission]);
 
   useEffect(() => {
     refresh();
   }, [refresh, refreshKey]);
 
   useEffect(() => {
-    if (!user) {
+    if (!user || !hasPermission("dashboard.view")) {
       setConnection("offline");
       return undefined;
     }
@@ -169,7 +252,7 @@ function Workspace({ user, onLogout }) {
       window.clearTimeout(retryTimer);
       socket?.close();
     };
-  }, [refresh, user]);
+  }, [hasPermission, refresh, user]);
 
   async function logout() {
     try {
@@ -196,11 +279,13 @@ function Workspace({ user, onLogout }) {
   }
 
   function canAcknowledgeAsset(asset) {
-    if (isAdmin) return true;
-    return (isOperator || isZoneManager)
+    return canAcknowledgeAlerts
       && asset.last_zone
-      && snapshot.zones.some((zone) => zone.id === asset.last_zone.id);
+      && availableZones.some((zone) => zone.id === asset.last_zone.id);
   }
+
+  const requiredPermission = viewPermissions[view];
+  const canViewCurrentPage = requiredPermission && hasPermission(requiredPermission);
 
   return (
     <div className="app-shell">
@@ -211,16 +296,14 @@ function Workspace({ user, onLogout }) {
         </a>
         <div className="sidebar-label">WORKSPACE</div>
         <nav aria-label="Main navigation">
-          <NavButton active={view === "overview"} onClick={() => { setSelectedAsset(null); setView("overview"); }}>Overview</NavButton>
-          <NavButton active={view === "assets"} onClick={() => { setSelectedAsset(null); setView("assets"); }}>Assets</NavButton>
-          <NavButton active={view === "readers"} onClick={() => { setSelectedAsset(null); setView("readers"); }}>Readers</NavButton>
-          <NavButton active={view === "alerts"} onClick={() => { setSelectedAsset(null); setView("alerts"); }}>Alerts <span className="nav-count">{snapshot.alerts.length}</span></NavButton>
-          <NavButton active={view === "reports"} onClick={() => { setSelectedAsset(null); setView("reports"); }}>Reports</NavButton>
-          {canManageAccess && <>
-            <NavButton active={view === "users"} onClick={() => { setSelectedAsset(null); setView("users"); }}>Users</NavButton>
-            {canManageRoles && <NavButton active={view === "roles"} onClick={() => { setSelectedAsset(null); setView("roles"); }}>Roles</NavButton>}
-            <NavButton active={view === "audit"} onClick={() => { setSelectedAsset(null); setView("audit"); }}>Audit log</NavButton>
-          </>}
+          {hasPermission("dashboard.view") && <NavButton active={view === "overview"} onClick={() => { setSelectedAsset(null); navigateTo("overview"); }}>Overview</NavButton>}
+          {hasPermission("assets.view") && <NavButton active={view === "assets"} onClick={() => { setSelectedAsset(null); navigateTo("assets"); }}>Assets</NavButton>}
+          {hasPermission("readers.view") && <NavButton active={view === "readers"} onClick={() => { setSelectedAsset(null); navigateTo("readers"); }}>Readers</NavButton>}
+          {hasPermission("alerts.view") && <NavButton active={view === "alerts"} onClick={() => { setSelectedAsset(null); navigateTo("alerts"); }}>Alerts <span className="nav-count">{snapshot.alerts.length}</span></NavButton>}
+          {hasPermission("reports.view") && <NavButton active={view === "reports"} onClick={() => { setSelectedAsset(null); navigateTo("reports"); }}>Reports</NavButton>}
+          {canManageAccess && <NavButton active={view === "users"} onClick={() => { setSelectedAsset(null); navigateTo("users"); }}>Users</NavButton>}
+          {canManageRoles && <NavButton active={view === "roles"} onClick={() => { setSelectedAsset(null); navigateTo("roles"); }}>Roles</NavButton>}
+          {hasPermission("audit.view") && <NavButton active={view === "audit"} onClick={() => { setSelectedAsset(null); navigateTo("audit"); }}>Audit log</NavButton>}
         </nav>
         <div className="sidebar-footer">
           <span className={`connection-dot ${connection}`} />
@@ -239,16 +322,17 @@ function Workspace({ user, onLogout }) {
         </header>
         <main className="content">
           {error && <div className="notice error" role="alert">{error}</div>}
-          {view === "overview" && <Overview snapshot={snapshot} onOpenAssets={() => setView("assets")} onSelectAsset={(asset) => { setView("assets"); setSelectedAsset(asset); }} canAcknowledge={canAcknowledgeAsset} onAcknowledge={acknowledgeAlert} />}
-          {view === "assets" && selectedAsset
-            ? <AssetDetail asset={selectedAsset} zones={snapshot.zones} canOperate={canOperateAssets} canAcknowledge={canAcknowledgeAsset} onBack={() => setSelectedAsset(null)} onChanged={changed} />
-            : view === "assets" && <AssetList user={user} canEdit={canEdit} isAdmin={isAdmin} zones={snapshot.zones} onSelect={setSelectedAsset} onChanged={changed} />}
-          {view === "readers" && <ReaderPage readers={snapshot.readers} />}
-          {view === "alerts" && <AlertsPage alerts={snapshot.alerts} canAcknowledge={canAcknowledgeAsset} onAcknowledge={acknowledgeAlert} onSelect={(asset) => { setView("assets"); setSelectedAsset(asset); }} />}
-          {view === "reports" && <ReportsPage reports={snapshot.reports} canDownload={!isOperator} canGenerateReports={user.role === "SUPER_ADMIN"} onChanged={changed} />}
-          {view === "users" && canManageAccess && <UsersPage user={user} zones={snapshot.zones} onChanged={changed} />}
-          {view === "roles" && canManageRoles && <RolesPage onChanged={changed} />}
-          {view === "audit" && canManageAccess && <AuditLogPage />}
+          {!canViewCurrentPage && <AccessDenied />}
+          {canViewCurrentPage && view === "overview" && <Overview snapshot={snapshot} canViewAssets={hasPermission("assets.view")} canViewReaders={hasPermission("readers.view")} canViewAlerts={hasPermission("alerts.view")} onOpenAssets={() => navigateTo("assets")} onSelectAsset={(asset) => { navigateTo("assets"); setSelectedAsset(asset); }} canAcknowledge={canAcknowledgeAsset} onAcknowledge={acknowledgeAlert} />}
+          {canViewCurrentPage && view === "assets" && selectedAsset
+            ? <AssetDetail asset={selectedAsset} zones={availableZones} canCheckIn={canCheckIn} canCheckOut={canCheckOut} canAcknowledge={canAcknowledgeAsset} onBack={() => setSelectedAsset(null)} onChanged={changed} />
+            : canViewCurrentPage && view === "assets" && <AssetList user={user} canCreate={canCreate} canEdit={canEdit} canDeactivate={hasPermission("assets.deactivate")} canImport={hasPermission("assets.import")} canViewInactive={hasPermission("assets.view_inactive")} zones={availableZones} onSelect={setSelectedAsset} onChanged={changed} />}
+          {canViewCurrentPage && view === "readers" && <ReaderPage readers={snapshot.readers} />}
+          {canViewCurrentPage && view === "alerts" && <AlertsPage alerts={snapshot.alerts} canAcknowledge={canAcknowledgeAsset} onAcknowledge={acknowledgeAlert} onSelect={(asset) => { navigateTo("assets"); setSelectedAsset(asset); }} />}
+          {canViewCurrentPage && view === "reports" && <ReportsPage reports={snapshot.reports} canDownload={hasPermission("reports.download")} canGenerateReports={hasPermission("reports.generate")} onChanged={changed} />}
+          {canViewCurrentPage && view === "users" && <UsersPage user={user} zones={availableZones} onChanged={changed} />}
+          {canViewCurrentPage && view === "roles" && <RolesPage permissions={user.permission_options || []} onChanged={changed} />}
+          {canViewCurrentPage && view === "audit" && <AuditLogPage />}
         </main>
       </div>
     </div>
@@ -268,18 +352,18 @@ function PageHeading({ eyebrow, title, description, action }) {
   );
 }
 
-function Overview({ snapshot, onOpenAssets, onSelectAsset, canAcknowledge, onAcknowledge }) {
+function Overview({ snapshot, canViewAssets, canViewReaders, canViewAlerts, onOpenAssets, onSelectAsset, canAcknowledge, onAcknowledge }) {
   const activeCount = snapshot.zones.reduce((total, zone) => total + zone.asset_count, 0);
   const offlineCount = snapshot.readers.filter((reader) => reader.status !== "online").length;
   return (
     <>
       <PageHeading eyebrow="FACTORY OVERVIEW" title="Zone board" description="A live view of assets, readers, and alerts across your assigned zones." />
-      <div className="stat-grid">
+      {canViewAssets && <div className="stat-grid">
         <StatCard label="Active assets" value={activeCount} detail="Across visible zones" />
-        <StatCard label="Readers online" value={`${snapshot.readers.length - offlineCount}/${snapshot.readers.length}`} detail="Heartbeat status" />
-        <StatCard label="Needs attention" value={snapshot.alerts.length} detail="Assets past the unseen window" warn={snapshot.alerts.length > 0} />
-      </div>
-      <section className="section-block">
+        {canViewReaders && <StatCard label="Readers online" value={`${snapshot.readers.length - offlineCount}/${snapshot.readers.length}`} detail="Heartbeat status" />}
+        {canViewAlerts && <StatCard label="Needs attention" value={snapshot.alerts.length} detail="Assets past the unseen window" warn={snapshot.alerts.length > 0} />}
+      </div>}
+      {canViewAssets && <section className="section-block">
         <div className="section-heading"><div><h2>Zones</h2><p className="muted">Select an asset to see its movement history.</p></div><button className="text-button" onClick={onOpenAssets}>All assets →</button></div>
         <div className="zone-grid">
           {snapshot.zones.map((zone) => (
@@ -288,7 +372,7 @@ function Overview({ snapshot, onOpenAssets, onSelectAsset, canAcknowledge, onAck
               <p className="muted small-text">{zone.readers_online}/{zone.reader_count} readers online</p>
               <div className="zone-assets">
                 {zone.assets.length
-                  ? zone.assets.map((asset) => <button key={asset.id} className="asset-chip" onClick={() => onSelectAsset(asset)}>{asset.name}<span>{asset.tag_id}</span></button>)
+                  ? zone.assets.map((asset) => canViewAssets ? <button key={asset.id} className="asset-chip" onClick={() => onSelectAsset(asset)}>{asset.name}<span>{asset.tag_id}</span></button> : <span key={asset.id} className="asset-chip">{asset.name}<span>{asset.tag_id}</span></span>)
                   : <span className="muted small-text">No active assets in this zone.</span>}
                 {zone.asset_count > zone.assets.length && <span className="muted small-text">+{zone.asset_count - zone.assets.length} more</span>}
               </div>
@@ -296,10 +380,10 @@ function Overview({ snapshot, onOpenAssets, onSelectAsset, canAcknowledge, onAck
           ))}
           {!snapshot.zones.length && <div className="empty-state">No zones are assigned to your account.</div>}
         </div>
-      </section>
+      </section>}
       <div className="overview-lower">
-        <section className="panel"><div className="section-heading"><div><h2>Reader status</h2><p className="muted">Current heartbeat state</p></div></div><ReaderTable readers={snapshot.readers.slice(0, 5)} /></section>
-        <section className="panel"><div className="section-heading"><div><h2>Unseen alerts</h2><p className="muted">Assets requiring a check</p></div></div><AlertList alerts={snapshot.alerts.slice(0, 5)} canAcknowledge={canAcknowledge} onAcknowledge={onAcknowledge} onSelect={onSelectAsset} /></section>
+        {canViewReaders && <section className="panel"><div className="section-heading"><div><h2>Reader status</h2><p className="muted">Current heartbeat state</p></div></div><ReaderTable readers={snapshot.readers.slice(0, 5)} /></section>}
+        {canViewAlerts && <section className="panel"><div className="section-heading"><div><h2>Unseen alerts</h2><p className="muted">Assets requiring a check</p></div></div><AlertList alerts={snapshot.alerts.slice(0, 5)} canViewAssets={canViewAssets} canAcknowledge={canAcknowledge} onAcknowledge={onAcknowledge} onSelect={onSelectAsset} /></section>}
       </div>
     </>
   );
@@ -326,21 +410,23 @@ function StatusPill({ status }) {
   return <span className={`status-pill ${status === "online" ? "online" : "offline"}`}><i />{status}</span>;
 }
 
-function AlertsPage({ alerts, canAcknowledge, onAcknowledge, onSelect }) {
-  return <><PageHeading eyebrow="ATTENTION" title="Unseen assets" description="Active assets that have not been scanned within the configured threshold." /><section className="panel"><AlertList alerts={alerts} canAcknowledge={canAcknowledge} onAcknowledge={onAcknowledge} onSelect={onSelect} /></section></>;
+function AlertsPage({ alerts, canViewAssets, canAcknowledge, onAcknowledge, onSelect }) {
+  return <><PageHeading eyebrow="ATTENTION" title="Unseen assets" description="Active assets that have not been scanned within the configured threshold." /><section className="panel"><AlertList alerts={alerts} canViewAssets={canViewAssets} canAcknowledge={canAcknowledge} onAcknowledge={onAcknowledge} onSelect={onSelect} /></section></>;
 }
 
-function AlertList({ alerts, canAcknowledge, onAcknowledge, onSelect }) {
+function AlertList({ alerts, canViewAssets, canAcknowledge, onAcknowledge, onSelect }) {
   if (!alerts.length) return <div className="empty-state">All active assets are within the unseen window.</div>;
   return <div className="alert-list">{alerts.map((asset) => (
     <div className="alert-item" key={asset.id}>
-      <button className="alert-row" onClick={() => onSelect(asset)}><span className="alert-icon">!</span><span className="alert-description"><strong>{asset.name}</strong><small>{asset.tag_id} · {asset.last_zone?.name || "No zone"} · Last seen {asset.last_seen_at ? formatDate(asset.last_seen_at) : "never"}</small></span><span className="alert-arrow">→</span></button>
+      {canViewAssets
+        ? <button className="alert-row" onClick={() => onSelect(asset)}><span className="alert-icon">!</span><span className="alert-description"><strong>{asset.name}</strong><small>{asset.tag_id} · {asset.last_zone?.name || "No zone"} · Last seen {asset.last_seen_at ? formatDate(asset.last_seen_at) : "never"}</small></span><span className="alert-arrow">→</span></button>
+        : <div className="alert-row"><span className="alert-icon">!</span><span className="alert-description"><strong>{asset.name}</strong><small>{asset.tag_id} · {asset.last_zone?.name || "No zone"}</small></span></div>}
       {canAcknowledge(asset) && <button className="text-button alert-ack" onClick={() => onAcknowledge(asset)}>Acknowledge</button>}
     </div>
   ))}</div>;
 }
 
-function AssetList({ user, canEdit, isAdmin, zones, onSelect, onChanged }) {
+function AssetList({ user, canCreate, canEdit, canDeactivate, canImport, canViewInactive, zones, onSelect, onChanged }) {
   const [assets, setAssets] = useState([]);
   const [count, setCount] = useState(0);
   const [search, setSearch] = useState("");
@@ -364,7 +450,7 @@ function AssetList({ user, canEdit, isAdmin, zones, onSelect, onChanged }) {
     if (query) params.set("search", query);
     if (zone) params.set("zone", zone);
     if (category) params.set("category", category);
-    if (isAdmin && includeInactive) params.set("include_inactive", "true");
+    if (canViewInactive && includeInactive) params.set("include_inactive", "true");
     try {
       const result = await api(`/assets/?${params}`);
       setAssets(result.results);
@@ -373,7 +459,7 @@ function AssetList({ user, canEdit, isAdmin, zones, onSelect, onChanged }) {
     } catch (requestError) {
       setError(requestError.message);
     }
-  }, [page, query, zone, category, isAdmin, includeInactive]);
+  }, [page, query, zone, category, canViewInactive, includeInactive]);
 
   useEffect(() => { loadAssets(); }, [loadAssets]);
 
@@ -415,7 +501,7 @@ function AssetList({ user, canEdit, isAdmin, zones, onSelect, onChanged }) {
   return (
     <>
       <PageHeading eyebrow="INVENTORY" title="Assets" description="Search and filter tracked assets, then open an item to view its movement timeline."
-        action={canEdit && <div className="heading-actions">{isAdmin && <label className="button secondary upload-button">{busy ? "Importing…" : "Import CSV"}<input type="file" accept=".csv,text/csv" onChange={uploadCsv} disabled={busy} /></label>}<button className="primary" onClick={() => setEditor({})}>Add asset</button></div>} />
+        action={(canCreate || canImport) && <div className="heading-actions">{canImport && <label className="button secondary upload-button">{busy ? "Importing…" : "Import CSV"}<input type="file" accept=".csv,text/csv" onChange={uploadCsv} disabled={busy} /></label>}{canCreate && <button className="primary" onClick={() => setEditor({})}>Add asset</button>}</div>} />
       {error && <div className="notice error" role="alert">{error}</div>}
       {notice && <div className="notice success" role="status">{notice}</div>}
       <section className="panel">
@@ -423,21 +509,21 @@ function AssetList({ user, canEdit, isAdmin, zones, onSelect, onChanged }) {
           <label className="search-field"><span className="sr-only">Search assets</span><input placeholder="Search name, tag, or assignee…" value={search} onChange={(event) => setSearch(event.target.value)} /></label>
           <select aria-label="Filter by zone" value={zone} onChange={(event) => { setZone(event.target.value); setPage(1); }}><option value="">All zones</option>{zones.map((item) => <option key={item.id} value={item.code}>{item.name}</option>)}</select>
           <select aria-label="Filter by category" value={category} onChange={(event) => { setCategory(event.target.value); setPage(1); }}><option value="">All categories</option>{["RAW", "WIP", "FG", "TOOL"].map((item) => <option key={item} value={item}>{item}</option>)}</select>
-          {isAdmin && <label className="checkbox-filter"><input type="checkbox" checked={includeInactive} onChange={(event) => setIncludeInactive(event.target.checked)} /> Include inactive</label>}
+          {canViewInactive && <label className="checkbox-filter"><input type="checkbox" checked={includeInactive} onChange={(event) => setIncludeInactive(event.target.checked)} /> Include inactive</label>}
         </div>
-        <AssetTable assets={assets} canEdit={canEdit} isAdmin={isAdmin} onSelect={onSelect} onEdit={setEditor} onDeactivate={deactivate} />
+        <AssetTable assets={assets} canEdit={canEdit} canDeactivate={canDeactivate} onSelect={onSelect} onEdit={setEditor} onDeactivate={deactivate} />
         <div className="pagination"><span>{count} result{count === 1 ? "" : "s"}</span><div><button className="secondary" disabled={page <= 1} onClick={() => setPage((value) => value - 1)}>Previous</button><span>Page {page} of {Math.max(1, Math.ceil(count / 20))}</span><button className="secondary" disabled={page * 20 >= count} onClick={() => setPage((value) => value + 1)}>Next</button></div></div>
       </section>
-      {editor && <AssetEditor asset={editor.id ? editor : null} zones={zones} requireZone={user.role === "ZONE_MANAGER"} onClose={() => setEditor(null)} onSaved={() => { setEditor(null); onChanged(); loadAssets(); }} />}
+      {editor && <AssetEditor asset={editor.id ? editor : null} zones={zones} requireZone={!user.permissions?.includes("plants.manage")} onClose={() => setEditor(null)} onSaved={() => { setEditor(null); onChanged(); loadAssets(); }} />}
     </>
   );
 }
 
-function AssetTable({ assets, canEdit, isAdmin, onSelect, onEdit, onDeactivate }) {
+function AssetTable({ assets, canEdit, canDeactivate, onSelect, onEdit, onDeactivate }) {
   if (!assets.length) return <div className="empty-state">No assets match your filters.</div>;
   return (
-    <div className="table-scroll"><table className="asset-table"><thead><tr><th>Asset</th><th>Tag</th><th>Category</th><th>Zone</th><th>Assigned to</th><th>Status</th>{canEdit && <th>Actions</th>}</tr></thead>
-      <tbody>{assets.map((asset) => <tr key={asset.id}><td data-label="Asset"><button className="table-link" onClick={() => onSelect(asset)}>{asset.name}</button></td><td data-label="Tag">{asset.tag_id}</td><td data-label="Category">{asset.category_label}</td><td data-label="Zone">{asset.last_zone?.name || "—"}</td><td data-label="Assigned to">{asset.assigned_to || "—"}</td><td data-label="Status">{asset.is_checked_out ? <span className="status-pill inactive"><i />Checked out</span> : asset.is_active ? (asset.unseen_alert ? <span className="status-pill offline"><i />Unseen</span> : <span className="status-pill online"><i />Active</span>) : <span className="status-pill inactive"><i />Inactive</span>}</td>{canEdit && <td data-label="Actions"><div className="table-actions"><button className="text-button" onClick={() => onEdit(asset)}>Edit</button>{isAdmin && asset.is_active && <button className="text-button danger-text" onClick={() => onDeactivate(asset)}>Deactivate</button>}</div></td>}</tr>)}</tbody>
+    <div className="table-scroll"><table className="asset-table"><thead><tr><th>Asset</th><th>Tag</th><th>Category</th><th>Zone</th><th>Assigned to</th><th>Status</th>{(canEdit || canDeactivate) && <th>Actions</th>}</tr></thead>
+      <tbody>{assets.map((asset) => <tr key={asset.id}><td data-label="Asset"><button className="table-link" onClick={() => onSelect(asset)}>{asset.name}</button></td><td data-label="Tag">{asset.tag_id}</td><td data-label="Category">{asset.category_label}</td><td data-label="Zone">{asset.last_zone?.name || "—"}</td><td data-label="Assigned to">{asset.assigned_to || "—"}</td><td data-label="Status">{asset.is_checked_out ? <span className="status-pill inactive"><i />Checked out</span> : asset.is_active ? (asset.unseen_alert ? <span className="status-pill offline"><i />Unseen</span> : <span className="status-pill online"><i />Active</span>) : <span className="status-pill inactive"><i />Inactive</span>}</td>{(canEdit || canDeactivate) && <td data-label="Actions"><div className="table-actions">{canEdit && <button className="text-button" onClick={() => onEdit(asset)}>Edit</button>}{canDeactivate && asset.is_active && <button className="text-button danger-text" onClick={() => onDeactivate(asset)}>Deactivate</button>}</div></td>}</tr>)}</tbody>
     </table></div>
   );
 }
@@ -497,7 +583,7 @@ function AssetEditor({ asset, zones, requireZone, onClose, onSaved }) {
   );
 }
 
-function AssetDetail({ asset, zones, canOperate, canAcknowledge, onBack, onChanged }) {
+function AssetDetail({ asset, zones, canCheckIn, canCheckOut, canAcknowledge, onBack, onChanged }) {
   const [detail, setDetail] = useState(asset);
   const [movements, setMovements] = useState([]);
   const [error, setError] = useState("");
@@ -513,7 +599,7 @@ function AssetDetail({ asset, zones, canOperate, canAcknowledge, onBack, onChang
       .catch((requestError) => setError(requestError.message));
   }, [asset.id]);
   const canActOnAsset = !detail.last_zone || zones.some((zone) => zone.id === detail.last_zone.id);
-  const canCheckOut = detail.last_zone && zones.some((zone) => zone.id === detail.last_zone.id);
+  const isLastZoneInScope = detail.last_zone && zones.some((zone) => zone.id === detail.last_zone.id);
 
   async function performAction(path, body) {
     setActionBusy(true);
@@ -537,9 +623,9 @@ function AssetDetail({ asset, zones, canOperate, canAcknowledge, onBack, onChang
       <PageHeading eyebrow={detail.tag_id} title={detail.name} description={`${detail.category_label || detail.category} · ${detail.assigned_to || "Unassigned"} · ${detail.last_zone?.name || "No zone"}`} />
       <div className="detail-grid">
         <section className="panel detail-summary"><p className="eyebrow">CURRENT STATUS</p><h2>{detail.is_checked_out ? "Checked out" : detail.is_active === false ? "Inactive" : detail.unseen_alert ? "Unseen alert" : "Active"}</h2><p className="muted">Last seen: {detail.last_seen_at ? formatDate(detail.last_seen_at) : "Never"}</p><p className="muted">Tag: {detail.tag_id}</p>
-          {canOperate && canActOnAsset && <div className="asset-operations">
-            {zones.length > 0 && <div className="check-in-controls"><label>Check in to<select value={checkInZone} onChange={(event) => setCheckInZone(event.target.value)}><option value="">Select a zone</option>{zones.map((zone) => <option key={zone.id} value={zone.id}>{zone.name}</option>)}</select></label><button className="secondary" disabled={!checkInZone || actionBusy} onClick={() => performAction("check-in", { zone_id: Number(checkInZone) })}>Check in</button></div>}
-            {canCheckOut && !detail.is_checked_out && <button className="secondary" disabled={actionBusy} onClick={() => performAction("check-out")}>Check out</button>}
+          {(canCheckIn || canCheckOut || canAcknowledge(detail)) && canActOnAsset && <div className="asset-operations">
+            {canCheckIn && zones.length > 0 && <div className="check-in-controls"><label>Check in to<select value={checkInZone} onChange={(event) => setCheckInZone(event.target.value)}><option value="">Select a zone</option>{zones.map((zone) => <option key={zone.id} value={zone.id}>{zone.name}</option>)}</select></label><button className="secondary" disabled={!checkInZone || actionBusy} onClick={() => performAction("check-in", { zone_id: Number(checkInZone) })}>Check in</button></div>}
+            {canCheckOut && isLastZoneInScope && !detail.is_checked_out && <button className="secondary" disabled={actionBusy} onClick={() => performAction("check-out")}>Check out</button>}
             {detail.unseen_alert && canAcknowledge(detail) && <button className="secondary" disabled={actionBusy} onClick={() => performAction("acknowledge-alert")}>Acknowledge alert</button>}
           </div>}
           {actionError && <div className="notice error" role="alert">{actionError}</div>}
@@ -640,6 +726,27 @@ function UsersPage({ user, zones, onChanged }) {
     }
   }
 
+  async function updateAccount(item, action) {
+    setError("");
+    setNotice("");
+    try {
+      if (action === "active") {
+        await api(`/users/${item.id}/`, {
+          method: "PATCH",
+          body: JSON.stringify({ is_active: !item.is_active }),
+        });
+        setNotice(item.is_active ? `${item.username} was deactivated.` : `${item.username} was activated.`);
+      } else {
+        await api(`/users/${item.id}/${action}/`, { method: "POST" });
+        setNotice(action === "unlock" ? `${item.username} was unlocked.` : `${item.username} must reset their password.`);
+      }
+      await load();
+      onChanged();
+    } catch (requestError) {
+      setError(requestError.message);
+    }
+  }
+
   return (
     <>
       <PageHeading eyebrow="ACCESS CONTROL" title="Users" description="Manage accounts and assign roles within your plant."
@@ -647,14 +754,15 @@ function UsersPage({ user, zones, onChanged }) {
       {error && <div className="notice error" role="alert">{error}</div>}
       {notice && <div className="notice success" role="status">{notice}</div>}
       <section className="panel">
-        <div className="table-scroll"><table><thead><tr><th>User</th><th>Role</th><th>Assigned zones</th><th>Actions</th></tr></thead>
+        <div className="table-scroll"><table><thead><tr><th>User</th><th>Role</th><th>Assigned zones</th><th>Account</th><th>Actions</th></tr></thead>
           <tbody>{users.map((item) => {
             const assignedZones = (item.zones || []).map((zoneId) => zones.find((zone) => zone.id === zoneId)?.name).filter(Boolean);
             return <tr key={item.id}>
               <td data-label="User"><strong>{item.username}</strong></td>
               <td data-label="Role">{item.role === "CUSTOM" ? roles.find((role) => role.id === item.custom_role)?.name || "Custom role" : item.role.replaceAll("_", " ")}</td>
               <td data-label="Assigned zones">{assignedZones.join(", ") || "None"}</td>
-              <td data-label="Actions"><div className="table-actions"><button className="text-button" onClick={() => editUser(item)}>Edit</button><button className="text-button danger-text" onClick={() => deleteUser(item)}>Delete</button></div></td>
+              <td data-label="Account">{!item.is_active ? "Inactive" : item.is_locked ? "Locked" : item.must_reset_password ? "Password reset required" : "Active"}</td>
+              <td data-label="Actions"><div className="table-actions"><button className="text-button" onClick={() => editUser(item)}>Edit</button>{item.is_locked && <button className="text-button" onClick={() => updateAccount(item, "unlock")}>Unlock</button>}<button className="text-button" onClick={() => updateAccount(item, "force-password-reset")}>Force password reset</button><button className="text-button" onClick={() => updateAccount(item, "active")}>{item.is_active ? "Deactivate" : "Activate"}</button><button className="text-button danger-text" onClick={() => deleteUser(item)}>Delete</button></div></td>
             </tr>;
           })}</tbody>
         </table></div>
@@ -679,32 +787,7 @@ function UsersPage({ user, zones, onChanged }) {
   );
 }
 
-const roleCapabilities = [
-  ["plants.view", "View assigned plant"],
-  ["dashboard.view", "View dashboard"],
-  ["assets.view", "View assets"],
-  ["assets.view_inactive", "View inactive assets"],
-  ["assets.create", "Create assets"],
-  ["assets.edit", "Edit assets"],
-  ["assets.deactivate", "Deactivate assets"],
-  ["assets.delete", "Delete assets"],
-  ["assets.import", "Import assets from CSV"],
-  ["assets.check_in", "Manually check assets in"],
-  ["assets.check_out", "Manually check assets out"],
-  ["alerts.view", "View alerts"],
-  ["alerts.acknowledge", "Acknowledge alerts"],
-  ["readers.view", "View readers"],
-  ["readers.manage", "Manage readers"],
-  ["zones.view", "View zones"],
-  ["zones.manage", "Manage zones"],
-  ["reports.view", "View reports"],
-  ["reports.download", "Download reports"],
-  ["users.manage", "Manage users"],
-  ["roles.view", "View custom roles"],
-  ["audit.view", "View audit logs"],
-];
-
-function RolesPage({ onChanged }) {
+function RolesPage({ permissions, onChanged }) {
   const [roles, setRoles] = useState([]);
   const [editor, setEditor] = useState(null);
   const [error, setError] = useState("");
@@ -793,7 +876,7 @@ function RolesPage({ onChanged }) {
           <div className="section-heading"><div><p className="eyebrow">ACCESS CONTROL</p><h2 id="role-form-title">{editor.id ? "Edit role" : "Create role"}</h2></div><button className="icon-button" onClick={() => setEditor(null)} aria-label="Close">×</button></div>
           <form onSubmit={saveRole}>
             <label className="role-name">Role name<input required maxLength="80" value={editor.name} onChange={(event) => setEditor((current) => ({ ...current, name: event.target.value }))} /></label>
-            <fieldset className="permission-list"><legend>Permissions</legend>{roleCapabilities.map(([capability, label]) => <label key={capability}><input type="checkbox" checked={editor.permissions.includes(capability)} onChange={() => togglePermission(capability)} /><span>{label}</span></label>)}</fieldset>
+            <fieldset className="permission-list"><legend>Permissions</legend>{permissions.map(({ code, label }) => <label key={code}><input type="checkbox" checked={editor.permissions.includes(code)} onChange={() => togglePermission(code)} /><span>{label}</span></label>)}</fieldset>
             <div className="form-actions"><button type="button" className="secondary" onClick={() => setEditor(null)}>Cancel</button><button className="primary" disabled={busy}>{busy ? "Saving…" : "Save role"}</button></div>
           </form>
         </section>
@@ -808,9 +891,15 @@ function AuditLogPage() {
   const [next, setNext] = useState(false);
   const [previous, setPrevious] = useState(false);
   const [error, setError] = useState("");
+  const [filters, setFilters] = useState({ action: "", actor: "", after: "", before: "" });
 
   useEffect(() => {
-    api(`/audit-logs/?page=${page}`)
+    const params = new URLSearchParams({ page: String(page) });
+    if (filters.action) params.set("action", filters.action);
+    if (filters.actor) params.set("actor__username", filters.actor);
+    if (filters.after) params.set("created_after", filters.after);
+    if (filters.before) params.set("created_before", filters.before);
+    api(`/audit-logs/?${params}`)
       .then((result) => {
         setEntries(result.results || result);
         setNext(Boolean(result.next));
@@ -818,21 +907,28 @@ function AuditLogPage() {
         setError("");
       })
       .catch((requestError) => setError(requestError.message));
-  }, [page]);
+  }, [page, filters]);
 
   return (
     <>
       <PageHeading eyebrow="GOVERNANCE" title="Audit log" description="Review recent changes and actions recorded for your plant." />
       {error && <div className="notice error" role="alert">{error}</div>}
       <section className="panel">
-        <div className="table-scroll"><table><thead><tr><th>Time</th><th>Actor</th><th>Action</th><th>Object</th><th>Zone</th><th>Details</th></tr></thead>
+        <div className="filters">
+          <input aria-label="Filter by action" placeholder="Action" value={filters.action} onChange={(event) => { setFilters((current) => ({ ...current, action: event.target.value })); setPage(1); }} />
+          <input aria-label="Filter by actor" placeholder="Actor username" value={filters.actor} onChange={(event) => { setFilters((current) => ({ ...current, actor: event.target.value })); setPage(1); }} />
+          <label>From<input type="date" value={filters.after} onChange={(event) => { setFilters((current) => ({ ...current, after: event.target.value })); setPage(1); }} /></label>
+          <label>To<input type="date" value={filters.before} onChange={(event) => { setFilters((current) => ({ ...current, before: event.target.value })); setPage(1); }} /></label>
+        </div>
+        <div className="table-scroll"><table><thead><tr><th>Time</th><th>Actor</th><th>Action</th><th>Object</th><th>Zone</th><th>IP address</th><th>Before / after</th></tr></thead>
           <tbody>{entries.map((entry) => <tr key={entry.id}>
             <td data-label="Time">{formatDate(entry.created_at)}</td>
             <td data-label="Actor">{entry.actor_username || "System"}</td>
             <td data-label="Action">{entry.action}</td>
             <td data-label="Object">{entry.object_type} · {entry.object_id}</td>
             <td data-label="Zone">{entry.zone_code || "Plant-wide"}</td>
-            <td data-label="Details"><code>{JSON.stringify(entry.details || {})}</code></td>
+            <td data-label="IP address">{entry.ip_address || "—"}</td>
+            <td data-label="Before / after"><code>{JSON.stringify({ before: entry.details?.before, after: entry.details?.after })}</code></td>
           </tr>)}</tbody>
         </table></div>
         {!entries.length && !error && <div className="empty-state">No audit activity has been recorded yet.</div>}
@@ -846,25 +942,6 @@ function ReportsPage({ reports, canDownload, canGenerateReports, onChanged }) {
   const [date, setDate] = useState("");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
-  const [blockedDownloads, setBlockedDownloads] = useState(() => new Set());
-  const [pendingDownload, setPendingDownload] = useState(null);
-
-  async function requestDownload(report) {
-    setError("");
-    setPendingDownload(report.id);
-    try {
-      await api(`/reports/${report.id}/download/`);
-    } catch (requestError) {
-      if (requestError.message.toLowerCase().includes("permission")) {
-        setBlockedDownloads((blocked) => new Set(blocked).add(report.id));
-        setError("Your role is not allowed to download reports.");
-      } else {
-        setError(requestError.message);
-      }
-    } finally {
-      setPendingDownload(null);
-    }
-  }
 
   async function generate(event) {
     event.preventDefault();
@@ -887,9 +964,7 @@ function ReportsPage({ reports, canDownload, canGenerateReports, onChanged }) {
       {error && <div className="notice error">{error}</div>}
       {notice && <div className="notice success">{notice}</div>}
       {canGenerateReports && <form className="panel report-form" onSubmit={generate}><label>Report date (leave blank for today)<input type="date" value={date} onChange={(event) => setDate(event.target.value)} /></label><button className="primary">Generate report</button></form>}
-      <section className="panel"><div className="table-scroll"><table><thead><tr><th>Date</th><th>Movements</th><th>Created</th><th>Download</th></tr></thead><tbody>{reports.map((report) => <tr key={report.id}><td data-label="Date">{report.report_date}</td><td data-label="Movements">{report.row_count}</td><td data-label="Created">{formatDate(report.created_at)}</td><td data-label="Download">{canDownload
-        ? <a className="text-button" href={`/api/reports/${report.id}/download/`}>Download</a>
-        : <button className="text-button" disabled={blockedDownloads.has(report.id) || pendingDownload === report.id} onClick={() => requestDownload(report)}>Download</button>}</td></tr>)}</tbody></table></div>{!reports.length && <div className="empty-state">No movement reports have been generated yet.</div>}</section>
+      <section className="panel"><div className="table-scroll"><table><thead><tr><th>Date</th><th>Movements</th><th>Created</th>{canDownload && <th>Download</th>}</tr></thead><tbody>{reports.map((report) => <tr key={report.id}><td data-label="Date">{report.report_date}</td><td data-label="Movements">{report.row_count}</td><td data-label="Created">{formatDate(report.created_at)}</td>{canDownload && <td data-label="Download"><a className="text-button" href={`/api/reports/${report.id}/download/`}>Download</a></td>}</tr>)}</tbody></table></div>{!reports.length && <div className="empty-state">No movement reports have been generated yet.</div>}</section>
     </>
   );
 }

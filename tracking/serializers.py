@@ -1,7 +1,9 @@
 from rest_framework import serializers
 from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
 from django.db.models import Q
+from django.contrib.auth.password_validation import validate_password
 
+from tracking.auditing import record_login_success
 from tracking.models import (
     Asset,
     AuditLog,
@@ -13,16 +15,22 @@ from tracking.models import (
     User,
     Zone,
 )
-from tracking.rbac import PLANT_ADMIN_CAPABILITIES
-from tracking.scoping import is_super_admin
+from tracking.rbac import (
+    CAPABILITY_LABELS,
+    CUSTOM_ROLE_CAPABILITIES,
+    permissions_for,
+)
+from tracking.scoping import is_super_admin, zones_for
 
 
 class TokenObtainPairWithRoleSerializer(TokenObtainPairSerializer):
     def validate(self, attrs):
         data = super().validate(attrs)
+        record_login_success(self.context.get("request"), self.user)
         data["username"] = self.user.username
         data["role"] = self.user.role
-        data["zones"] = list(self.user.zones.values_list("code", flat=True))
+        data["zones"] = list(zones_for(self.user).values_list("code", flat=True))
+        data["permissions"] = sorted(permissions_for(self.user))
         return data
 
 
@@ -171,14 +179,41 @@ class MovementReportSerializer(serializers.ModelSerializer):
 
 
 class UserSerializer(serializers.ModelSerializer):
-    zones = ZoneSerializer(many=True, read_only=True)
+    zones = serializers.SerializerMethodField()
     plant_id = serializers.IntegerField(read_only=True)
     custom_role_id = serializers.IntegerField(read_only=True)
+    permissions = serializers.SerializerMethodField()
+    permission_options = serializers.SerializerMethodField()
 
     class Meta:
         model = User
-        fields = ["id", "username", "role", "plant_id", "custom_role_id", "zones"]
+        fields = [
+            "id",
+            "username",
+            "role",
+            "plant_id",
+            "custom_role_id",
+            "zones",
+            "permissions",
+            "permission_options",
+            "is_active",
+            "is_locked",
+            "must_reset_password",
+        ]
         read_only_fields = fields
+
+    def get_permissions(self, obj):
+        return sorted(permissions_for(obj))
+
+    def get_zones(self, obj):
+        return ZoneSerializer(zones_for(obj), many=True).data
+
+    def get_permission_options(self, obj):
+        return [
+            {"code": code, "label": label}
+            for code, label in sorted(CAPABILITY_LABELS.items())
+            if code in CUSTOM_ROLE_CAPABILITIES
+        ]
 
 
 class UserManagementSerializer(serializers.ModelSerializer):
@@ -195,12 +230,26 @@ class UserManagementSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = User
-        fields = ["id", "username", "password", "role", "zones", "custom_role", "plant_id"]
+        fields = [
+            "id",
+            "username",
+            "password",
+            "role",
+            "zones",
+            "custom_role",
+            "plant_id",
+            "is_active",
+            "is_locked",
+            "must_reset_password",
+        ]
         extra_kwargs = {
             "password": {"write_only": True, "required": False},
             "username": {"required": True},
             "role": {"required": True},
             "custom_role": {"required": False, "allow_null": True},
+            "is_active": {"required": False},
+            "is_locked": {"read_only": True},
+            "must_reset_password": {"read_only": True},
         }
 
     def validate(self, attrs):
@@ -209,6 +258,8 @@ class UserManagementSerializer(serializers.ModelSerializer):
         instance = self.instance
         if instance and instance.role == User.Role.SUPER_ADMIN and not is_super_admin(user):
             raise serializers.ValidationError("You cannot modify a Super Admin.")
+        if instance == user and attrs.get("is_active") is False:
+            raise serializers.ValidationError({"is_active": "You cannot deactivate your own account."})
 
         role = attrs.get("role", instance.role if instance else None)
         custom_role = attrs.get(
@@ -296,12 +347,16 @@ class PlantRoleSerializer(serializers.ModelSerializer):
 
     def validate(self, attrs):
         user = self.context["request"].user
-        plant = attrs.get("plant", self.instance.plant if self.instance else None)
+        plant = attrs.get(
+            "plant",
+            self.instance.plant if self.instance else user.plant,
+        )
         if is_super_admin(user):
             if plant is None:
                 raise serializers.ValidationError(
                     {"plant_id": "A plant is required for the custom role."}
                 )
+            attrs["plant"] = plant
         elif plant is not None and plant.pk != user.plant_id:
             raise serializers.ValidationError(
                 {"plant_id": "You can only manage roles in your assigned plant."}
@@ -316,7 +371,7 @@ class PlantRoleSerializer(serializers.ModelSerializer):
         return attrs
 
     def validate_permissions(self, permissions):
-        invalid = sorted(set(permissions) - PLANT_ADMIN_CAPABILITIES)
+        invalid = sorted(set(permissions) - CUSTOM_ROLE_CAPABILITIES)
         if invalid:
             raise serializers.ValidationError(
                 f"Unsupported or privileged capabilities: {', '.join(invalid)}."
@@ -342,7 +397,17 @@ class AuditLogSerializer(serializers.ModelSerializer):
             "action",
             "object_type",
             "object_id",
+            "ip_address",
             "details",
             "created_at",
         ]
         read_only_fields = fields
+
+
+class PasswordChangeSerializer(serializers.Serializer):
+    current_password = serializers.CharField(required=False, allow_blank=True, write_only=True)
+    new_password = serializers.CharField(write_only=True)
+
+    def validate_new_password(self, value):
+        validate_password(value, user=self.context["request"].user)
+        return value

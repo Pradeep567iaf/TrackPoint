@@ -14,12 +14,21 @@ class HasCapability(BasePermission):
         )
 
 
+class DenyByDefault(BasePermission):
+    def has_permission(self, request, view):
+        return False
+
+
 class CanImportAssets(HasCapability):
     capability = "assets.import"
 
 
 class CanDeactivateAssets(HasCapability):
     capability = "assets.deactivate"
+
+
+class CanViewAlerts(HasCapability):
+    capability = "alerts.view"
 
 
 class CanDownloadReports(HasCapability):

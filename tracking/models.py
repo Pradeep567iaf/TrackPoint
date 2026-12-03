@@ -56,6 +56,9 @@ class User(AbstractUser):
         related_name="users",
     )
     zones = models.ManyToManyField("Zone", blank=True, related_name="users")
+    failed_login_attempts = models.PositiveSmallIntegerField(default=0)
+    is_locked = models.BooleanField(default=False)
+    must_reset_password = models.BooleanField(default=False)
 
     def __str__(self):
         return f"{self.username} ({self.role})"
@@ -182,6 +185,7 @@ class AuditLog(models.Model):
     action = models.CharField(max_length=80)
     object_type = models.CharField(max_length=100)
     object_id = models.CharField(max_length=64)
+    ip_address = models.GenericIPAddressField(null=True, blank=True)
     details = models.JSONField(default=dict, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 

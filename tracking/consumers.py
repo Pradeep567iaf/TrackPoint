@@ -1,17 +1,64 @@
+from asgiref.sync import sync_to_async
 from channels.generic.websocket import AsyncJsonWebsocketConsumer
+
+from tracking.rbac import user_can
+from tracking.scoping import is_plant_admin, is_super_admin, zones_for
+
+
+@sync_to_async
+def dashboard_groups_for(user):
+    if not user_can(user, "dashboard.view"):
+        return []
+    if is_super_admin(user):
+        return ["dashboard_global"]
+    if is_plant_admin(user):
+        return [f"dashboard_plant_{user.plant_id}"]
+    zone_ids = zones_for(user).values_list("id", flat=True)
+    return [f"dashboard_zone_{zone_id}" for zone_id in zone_ids]
+
+
+@sync_to_async
+def can_receive_dashboard_update(user_id, group):
+    from tracking.models import User
+
+    user = User.objects.filter(pk=user_id, is_active=True, is_locked=False).first()
+    if user is None or not user_can(user, "dashboard.view"):
+        return False
+    if group == "dashboard_global":
+        return is_super_admin(user)
+    if group.startswith("dashboard_plant_"):
+        return is_plant_admin(user) and group == f"dashboard_plant_{user.plant_id}"
+    if group.startswith("dashboard_zone_"):
+        try:
+            zone_id = int(group.removeprefix("dashboard_zone_"))
+        except ValueError:
+            return False
+        return zones_for(user).filter(pk=zone_id).exists()
+    return False
 
 
 class DashboardConsumer(AsyncJsonWebsocketConsumer):
     async def connect(self):
-        if not self.scope["user"].is_authenticated:
+        user = self.scope["user"]
+        if not user.is_authenticated:
             await self.close(code=4401)
             return
-        await self.channel_layer.group_add("dashboard_updates", self.channel_name)
+        self.groups = await dashboard_groups_for(user)
+        if not self.groups:
+            await self.close(code=4403)
+            return
+        for group in self.groups:
+            await self.channel_layer.group_add(group, self.channel_name)
         await self.accept()
 
     async def disconnect(self, close_code):
-        if self.scope["user"].is_authenticated:
-            await self.channel_layer.group_discard("dashboard_updates", self.channel_name)
+        for group in getattr(self, "groups", []):
+            await self.channel_layer.group_discard(group, self.channel_name)
 
     async def dashboard_update(self, event):
+        if not await can_receive_dashboard_update(
+            self.scope["user"].pk,
+            event.get("scope", ""),
+        ):
+            return
         await self.send_json({"type": "refresh"})
