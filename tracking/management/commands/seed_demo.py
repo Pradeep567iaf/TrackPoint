@@ -32,11 +32,11 @@ class Command(BaseCommand):
 
     def handle(self, *args, **options):
         password_variables = {
-            "superadmin": "DEMO_SUPERADMIN_PASSWORD",
-            "plantadmin": "DEMO_PLANTADMIN_PASSWORD",
-            "zonemanager": "DEMO_ZONEMANAGER_PASSWORD",
-            "operator": "DEMO_OPERATOR_PASSWORD",
-            "viewer": "DEMO_VIEWER_PASSWORD",
+            "superadmin": "SuperAdmin#12345",
+            "plantadmin": "PlantAdmin#12345",
+            "zonemanager": "ZoneManager#12345",
+            "operator": "Operator#12345",
+            "viewer": "Viewer#12345",
         }
         passwords = {
             username: os.environ.get(variable)
