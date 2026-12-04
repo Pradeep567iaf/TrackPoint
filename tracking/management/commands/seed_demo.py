@@ -1,4 +1,6 @@
-from django.core.management.base import BaseCommand
+import os
+
+from django.core.management.base import BaseCommand, CommandError
 from django.utils import timezone
 
 from tracking.models import Asset, Plant, Reader, User, Zone
@@ -29,6 +31,28 @@ class Command(BaseCommand):
     help = "Create demo zones, readers, assets, and users."
 
     def handle(self, *args, **options):
+        password_variables = {
+            "superadmin": "DEMO_SUPERADMIN_PASSWORD",
+            "plantadmin": "DEMO_PLANTADMIN_PASSWORD",
+            "zonemanager": "DEMO_ZONEMANAGER_PASSWORD",
+            "operator": "DEMO_OPERATOR_PASSWORD",
+            "viewer": "DEMO_VIEWER_PASSWORD",
+        }
+        passwords = {
+            username: os.environ.get(variable)
+            for username, variable in password_variables.items()
+        }
+        missing_passwords = [
+            variable
+            for username, variable in password_variables.items()
+            if not passwords[username]
+        ]
+        if missing_passwords:
+            raise CommandError(
+                "Set demo account passwords in the environment: "
+                + ", ".join(missing_passwords)
+            )
+
         plant, _created = Plant.objects.get_or_create(
             code="default-plant",
             defaults={"name": "Default Plant"},
@@ -69,7 +93,7 @@ class Command(BaseCommand):
 
         self._user(
             "superadmin",
-            "SuperAdmin#12345",
+            passwords["superadmin"],
             User.Role.SUPER_ADMIN,
             list(zones.values()),
             plant=plant,
@@ -78,26 +102,38 @@ class Command(BaseCommand):
         )
         self._user(
             "plantadmin",
-            "PlantAdmin#12345",
+            passwords["plantadmin"],
             User.Role.PLANT_ADMIN,
             list(zones.values()),
             plant=plant,
         )
         self._user(
             "zonemanager",
-            "ZoneManager#12345",
+            passwords["zonemanager"],
             User.Role.ZONE_MANAGER,
             [zones["STORES"], zones["ASSEMBLY"]],
             plant=plant,
         )
-        self._user("operator", "Oper#12345", User.Role.OPERATOR, [zones["SHIPPING"]], plant=plant)
-        self._user("viewer", "Viewer#12345", User.Role.VIEWER, list(zones.values()), plant=plant)
+        self._user(
+            "operator",
+            passwords["operator"],
+            User.Role.OPERATOR,
+            [zones["SHIPPING"]],
+            plant=plant,
+        )
+        self._user(
+            "viewer",
+            passwords["viewer"],
+            User.Role.VIEWER,
+            list(zones.values()),
+            plant=plant,
+        )
         self.stdout.write(self.style.SUCCESS("Demo data ready."))
-        self.stdout.write("superadmin / SuperAdmin#12345   plant-wide, full access")
-        self.stdout.write("plantadmin / PlantAdmin#12345   assigned plant, full plant access")
-        self.stdout.write("zonemanager / ZoneManager#12345 STORES + ASSEMBLY, create/edit and manual asset actions")
-        self.stdout.write("operator / Oper#12345           SHIPPING, check-in/out and alert acknowledgment")
-        self.stdout.write("viewer / Viewer#12345           all zones, read-only")
+        self.stdout.write("superadmin (DEMO_SUPERADMIN_PASSWORD)   plant-wide, full access")
+        self.stdout.write("plantadmin (DEMO_PLANTADMIN_PASSWORD)   assigned plant, full plant access")
+        self.stdout.write("zonemanager (DEMO_ZONEMANAGER_PASSWORD) STORES + ASSEMBLY")
+        self.stdout.write("operator (DEMO_OPERATOR_PASSWORD)       SHIPPING, manual asset actions")
+        self.stdout.write("viewer (DEMO_VIEWER_PASSWORD)           all zones, read-only")
 
     def _user(self, username, password, role, zone_list, plant, staff=False, superuser=False):
         user, _created = User.objects.get_or_create(username=username)

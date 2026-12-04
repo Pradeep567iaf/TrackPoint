@@ -1,11 +1,165 @@
+x-app-environment: &app-environment
+  DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY:?Set DJANGO_SECRET_KEY in .env}
+  DJANGO_DEBUG: ${DJANGO_DEBUG:-0}
+  DJANGO_ALLOWED_HOSTS: "${DJANGO_ALLOWED_HOSTS:-localhost,127.0.0.1},${PUBLIC_DOMAIN:-localhost}"
+  DJANGO_CSRF_TRUSTED_ORIGINS: "https://${PUBLIC_DOMAIN:-localhost}"
+  DJANGO_SECURE_COOKIES: "1"
+  PUBLIC_DOMAIN: ${PUBLIC_DOMAIN:-localhost}
+  POSTGRES_DB: ${POSTGRES_DB:-trackpoint}
+  POSTGRES_USER: ${POSTGRES_USER:-trackpoint}
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+  POSTGRES_HOST: db
+  POSTGRES_PORT: 5432
+  REDIS_URL: redis://redis:6379/0
+  CHANNEL_REDIS_URL: redis://redis:6379/1
+  MQTT_BROKER_HOST: mosquitto
+  MQTT_BROKER_PORT: 1883
+  DEDUP_WINDOW_SECONDS: ${DEDUP_WINDOW_SECONDS:-10}
+  HEARTBEAT_TIMEOUT_SECONDS: ${HEARTBEAT_TIMEOUT_SECONDS:-90}
+  UNSEEN_THRESHOLD_MINUTES: ${UNSEEN_THRESHOLD_MINUTES:-10}
+  DEMO_SUPERADMIN_PASSWORD: ${DEMO_SUPERADMIN_PASSWORD:-}
+  DEMO_PLANTADMIN_PASSWORD: ${DEMO_PLANTADMIN_PASSWORD:-}
+  DEMO_ZONEMANAGER_PASSWORD: ${DEMO_ZONEMANAGER_PASSWORD:-}
+  DEMO_OPERATOR_PASSWORD: ${DEMO_OPERATOR_PASSWORD:-}
+  DEMO_VIEWER_PASSWORD: ${DEMO_VIEWER_PASSWORD:-}
+
 services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-trackpoint}
+      POSTGRES_USER: ${POSTGRES_USER:-trackpoint}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
   mosquitto:
     image: eclipse-mosquitto:2
     ports:
-      - "1883:1883"
+      - "127.0.0.1:1883:1883"
     volumes:
       - ./deploy/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
-  redis:
-    image: redis:7
+      - mosquitto_data:/mosquitto/data
+    healthcheck:
+      test: ["CMD", "mosquitto_pub", "-h", "127.0.0.1", "-p", "1883", "-t", "healthcheck", "-m", "ok"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  web:
+    build: .
+    environment: *app-environment
+    command: >
+      sh -c "python manage.py migrate --noinput &&
+             python manage.py collectstatic --noinput &&
+             daphne -b 0.0.0.0 -p 8000 config.asgi:application"
+    expose:
+      - "8000"
+    volumes:
+      - media_data:/app/media
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      mosquitto:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/dashboard/')"
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    restart: unless-stopped
+
+  proxy:
+    image: caddy:2-alpine
+    environment:
+      PUBLIC_DOMAIN: ${PUBLIC_DOMAIN:-localhost}
     ports:
-      - "6379:6379"
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      web:
+        condition: service_healthy
+    restart: unless-stopped
+
+  simulator:
+    build: .
+    environment: *app-environment
+    command: ["python", "simulator/reader_simulator.py", "--host", "mosquitto"]
+    depends_on:
+      mosquitto:
+        condition: service_healthy
+    restart: unless-stopped
+
+  worker:
+    build: .
+    environment: *app-environment
+    command: ["celery", "-A", "config", "worker", "--loglevel=info"]
+    volumes:
+      - media_data:/app/media
+    depends_on:
+      web:
+        condition: service_healthy
+    restart: unless-stopped
+
+  beat:
+    build: .
+    environment: *app-environment
+    command: ["celery", "-A", "config", "beat", "--loglevel=info"]
+    volumes:
+      - media_data:/app/media
+    depends_on:
+      web:
+        condition: service_healthy
+    restart: unless-stopped
+
+  mqtt_consumer:
+    build: .
+    environment: *app-environment
+    command: ["python", "manage.py", "mqtt_consumer"]
+    depends_on:
+      web:
+        condition: service_healthy
+      mosquitto:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+  redis_data:
+  mosquitto_data:
+  media_data:
+  caddy_data:
+  caddy_config:

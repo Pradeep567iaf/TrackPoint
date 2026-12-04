@@ -2,20 +2,57 @@ import React, { useCallback, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import "./style.css";
 
-const api = async (path, options = {}) => {
+const ACCESS_TOKEN_KEY = "trackpoint.access";
+const REFRESH_TOKEN_KEY = "trackpoint.refresh";
+let refreshRequest = null;
+
+function clearTokens() {
+  sessionStorage.removeItem(ACCESS_TOKEN_KEY);
+  sessionStorage.removeItem(REFRESH_TOKEN_KEY);
+}
+
+async function refreshAccessToken() {
+  const refresh = sessionStorage.getItem(REFRESH_TOKEN_KEY);
+  if (!refresh) return false;
+  if (!refreshRequest) {
+    refreshRequest = fetch("/api/auth/token/refresh/", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({ refresh }),
+    })
+      .then(async (response) => {
+        if (!response.ok) return false;
+        const tokens = await response.json();
+        sessionStorage.setItem(ACCESS_TOKEN_KEY, tokens.access);
+        if (tokens.refresh) sessionStorage.setItem(REFRESH_TOKEN_KEY, tokens.refresh);
+        return true;
+      })
+      .catch(() => false)
+      .finally(() => { refreshRequest = null; });
+  }
+  return refreshRequest;
+}
+
+const api = async (path, options = {}, canRefresh = true) => {
   const headers = new Headers(options.headers || {});
   headers.set("Accept", "application/json");
   if (options.body && !(options.body instanceof FormData)) {
     headers.set("Content-Type", "application/json");
   }
-  if (!["GET", "HEAD"].includes((options.method || "GET").toUpperCase())) {
-    headers.set("X-CSRFToken", readCookie("csrftoken"));
+  const access = sessionStorage.getItem(ACCESS_TOKEN_KEY);
+  if (access) {
+    headers.set("Authorization", `Bearer ${access}`);
   }
   const response = await fetch(`/api${path}`, {
-    credentials: "same-origin",
     ...options,
     headers,
   });
+  if (response.status === 401 && !path.startsWith("/auth/token/")) {
+    if (canRefresh && await refreshAccessToken()) {
+      return api(path, options, false);
+    }
+    clearTokens();
+  }
   const payload = response.status === 204 ? null : await response.json().catch(() => null);
   if (!response.ok) {
     const formatError = (value) => {
@@ -32,15 +69,6 @@ const api = async (path, options = {}) => {
   }
   return payload;
 };
-
-function readCookie(name) {
-  return document.cookie
-    .split("; ")
-    .find((cookie) => cookie.startsWith(`${name}=`))
-    ?.split("=")
-    .slice(1)
-    .join("=");
-}
 
 const viewPermissions = {
   overview: "dashboard.view",
@@ -90,11 +118,13 @@ function Login({ onLogin }) {
     setError("");
     setBusy(true);
     try {
-      await api("/auth/csrf/");
-      const currentUser = await api("/auth/login/", {
+      const tokens = await api("/auth/token/", {
         method: "POST",
         body: JSON.stringify({ username, password }),
       });
+      sessionStorage.setItem(ACCESS_TOKEN_KEY, tokens.access);
+      sessionStorage.setItem(REFRESH_TOKEN_KEY, tokens.refresh);
+      const currentUser = await api("/me/");
       onLogin(currentUser);
     } catch (requestError) {
       setError(requestError.message);
@@ -237,12 +267,28 @@ function Workspace({ user, onLogout }) {
     const connect = () => {
       if (stopped) return;
       const scheme = window.location.protocol === "https:" ? "wss:" : "ws:";
-      socket = new WebSocket(`${scheme}//${window.location.host}/ws/dashboard/`);
+      const access = sessionStorage.getItem(ACCESS_TOKEN_KEY);
+      socket = new WebSocket(
+        `${scheme}//${window.location.host}/ws/dashboard/`,
+        access ? ["jwt", access] : undefined,
+      );
       socket.onopen = () => setConnection("live");
       socket.onmessage = () => refresh();
       socket.onerror = () => socket.close();
-      socket.onclose = () => {
+      socket.onclose = async (event) => {
+        if (event.code === 4403) {
+          setConnection("offline");
+          return;
+        }
         setConnection("reconnecting");
+        if (event.code === 4401) {
+          try {
+            await api("/me/");
+          } catch {
+            if (!stopped) onLogout();
+            return;
+          }
+        }
         if (!stopped) retryTimer = window.setTimeout(connect, 2000);
       };
     };
@@ -252,15 +298,11 @@ function Workspace({ user, onLogout }) {
       window.clearTimeout(retryTimer);
       socket?.close();
     };
-  }, [hasPermission, refresh, user]);
+  }, [hasPermission, onLogout, refresh, user]);
 
   async function logout() {
-    try {
-      await api("/auth/logout/", { method: "POST" });
-      onLogout();
-    } catch (requestError) {
-      setError(requestError.message);
-    }
+    clearTokens();
+    onLogout();
   }
 
   function changed() {
@@ -892,6 +934,10 @@ function AuditLogPage() {
   const [previous, setPrevious] = useState(false);
   const [error, setError] = useState("");
   const [filters, setFilters] = useState({ action: "", actor: "", after: "", before: "" });
+  const clearFilters = () => {
+    setFilters({ action: "", actor: "", after: "", before: "" });
+    setPage(1);
+  };
 
   useEffect(() => {
     const params = new URLSearchParams({ page: String(page) });
@@ -919,6 +965,7 @@ function AuditLogPage() {
           <input aria-label="Filter by actor" placeholder="Actor username" value={filters.actor} onChange={(event) => { setFilters((current) => ({ ...current, actor: event.target.value })); setPage(1); }} />
           <label>From<input type="date" value={filters.after} onChange={(event) => { setFilters((current) => ({ ...current, after: event.target.value })); setPage(1); }} /></label>
           <label>To<input type="date" value={filters.before} onChange={(event) => { setFilters((current) => ({ ...current, before: event.target.value })); setPage(1); }} /></label>
+          <button type="button" className="secondary" onClick={clearFilters}>Reset filters</button>
         </div>
         <div className="table-scroll"><table><thead><tr><th>Time</th><th>Actor</th><th>Action</th><th>Object</th><th>Zone</th><th>IP address</th><th>Before / after</th></tr></thead>
           <tbody>{entries.map((entry) => <tr key={entry.id}>

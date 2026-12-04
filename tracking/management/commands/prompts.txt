@@ -1,9 +1,267 @@
-You are a python backend assitant and i want the Viewer role to View dashboard and assets,
-Download reports but no permission to Create/ edit assets, Deactivate / delete assets, Bulk CSV import , Manual check-in/ check-out of an asset, Acknowledge  alerts, Manage readers and zones,
-Manage users and assign roles, Create/ edit roles and permissions and View audit log.
+PROMPT 1 - Add or verify the Super Admin role
+
+Act as a senior Django backend developer. Inspect the existing user model, role definitions, permission checks, migrations, seed data, and tests.
+
+Ensure the project has a Super Admin role, following existing project conventions. Do not invent or broaden its permissions; report the permissions it currently has and ask for clarification if they are undefined or inconsistent.
+
+Preserve behavior for other roles. Add or update focused tests and run them. Summarize the changes and test results without claiming tests passed unless you ran them.
 
 
-you are a python backend developer and 
-I want few permission checks for ZoneManager role . 
-Allowed permission for this roles are - View dashboard and assets of own zones,
- Manaual check-in/check-out of an assets of own zones, Acknowledge alerts of own zone and permission not allowed for this roles are Create/edit assets, Deactivate / delete assets, Bulk CSV import, Manage readers and zones, Download reports, Manage users and assign roles, Create/ edit roles and permissions and View audit log
+PROMPT 2 - Add or verify the Plant Admin role
+
+Act as a senior Django backend developer. Inspect the existing user model, role definitions, permission checks, migrations, seed data, and tests.
+
+Ensure the project supports both Super Admin and Plant Admin roles, following existing project conventions. Do not infer Plant Admin permissions from the role name; use only requirements already specified in the project or ask me to clarify missing rules.
+
+Preserve behavior for other roles. Add or update focused tests and run them. Summarize the changes and test results without claiming tests passed unless you ran them.
+
+
+PROMPT 3 - Define the five project roles
+
+Act as a senior Django backend developer. Inspect the existing role and permission implementation before changing it.
+
+The project must support these five roles:
+- Super Admin
+- Plant Admin
+- Zone Manager
+- Operator
+- Viewer
+
+Use the project's existing role conventions and preserve existing data where possible. Do not assume what each role may do based only on its name. Apply permission rules only when they are explicitly specified elsewhere; identify any missing or conflicting rules before making authorization changes.
+
+Add or update focused tests for the role definitions and report the changed files and test results.
+
+
+PROMPT 4 - Fix demo-user seeding
+
+Act as a senior Django developer. Diagnose why the `seed_demo` management command does not create all expected demo users.
+
+Inspect the command, role and user models, required environment variables, and existing tests. Reproduce the problem, fix its root cause, and ensure the command creates or updates one demo user for each configured role without duplicating users on repeated runs.
+
+Keep passwords out of source code and logs; read them from environment variables. Add focused tests for missing password configuration and successful/repeated seeding. Run the relevant tests and summarize the result.
+
+
+PROMPT 5 - Set Viewer permissions
+
+Act as a senior Django REST Framework and React developer. Inspect the existing permission model, API authorization, data scoping, frontend permission handling, and related tests.
+
+Configure the Viewer role to allow:
+- Viewing the dashboard and assets within the user's existing data scope.
+- Viewing and downloading reports within the user's existing data scope.
+
+Deny the Viewer role:
+- Creating, editing, deactivating, or deleting assets.
+- Bulk asset import.
+- Manual asset check-in or check-out.
+- Acknowledging alerts.
+- Managing readers or zones.
+- Managing users or assigning roles.
+- Creating or editing roles or permissions.
+- Viewing audit logs.
+
+Enforce these rules in the backend, not only in the UI. Update frontend controls to reflect effective permissions. Preserve other roles' behavior, add focused tests for allowed and denied actions, run them, and report the results.
+
+
+PROMPT 6 - Set Operator permissions
+
+Act as a senior Django REST Framework and React developer. Inspect the existing role and permission implementation, API authorization, zone scoping, frontend permission handling, and tests.
+
+Configure the Operator role to allow, only within the user's assigned zones:
+- Viewing the dashboard and assets.
+- Manually checking assets in and out.
+- Viewing and acknowledging alerts.
+
+Deny the Operator role:
+- Creating, editing, deactivating, or deleting assets.
+- Bulk asset import.
+- Managing readers or zones.
+- Downloading reports.
+- Managing users or assigning roles.
+- Creating or editing roles or permissions.
+- Viewing audit logs.
+
+Enforce the permissions and zone scope in the backend. Update the frontend to reflect effective permissions without treating hidden controls as security. Preserve other roles' behavior, add focused tests, run them, and summarize the results.
+
+
+PROMPT 7 - Fix Operator report-download feedback
+
+Act as a senior Django and React developer. The Operator role is not permitted to download reports.
+
+Inspect the report-download API and frontend flow. Ensure an Operator cannot download a report, the UI does not leave the download button stuck in a loading or disabled state, and an attempted unauthorized request produces a clear permission-denied message.
+
+Do not grant report-download permission to fix the UI. Preserve access for roles that are authorized to download reports. Add focused backend and frontend tests where the project supports them, run relevant tests, and report the results.
+
+
+PROMPT 8 - Set Zone Manager permissions
+
+Act as a senior Django REST Framework and React developer. Inspect the existing permission checks, zone-scoping logic, frontend permission handling, and tests.
+
+Configure the Zone Manager role to allow, only within the user's assigned zones:
+- Viewing the dashboard and assets.
+- Manually checking assets in and out.
+- Viewing and acknowledging alerts.
+
+Deny the Zone Manager role:
+- Creating, editing, deactivating, or deleting assets.
+- Bulk asset import.
+- Managing readers or zones.
+- Downloading reports.
+- Managing users or assigning roles.
+- Creating or editing roles or permissions.
+- Viewing audit logs.
+
+Enforce authorization and zone scope on the server for direct API requests as well as frontend actions. Preserve other roles' behavior, add focused tests including cross-zone access, run them, and report the results.
+
+
+PROMPT 9 - Diagnose Zone Manager asset-save denial
+
+Act as a senior Django REST Framework and React developer. The current Zone Manager policy denies general asset creation and editing but allows manual check-in/check-out within assigned zones.
+
+Diagnose why a Zone Manager sees a permission error when saving an asset-related action. Trace the frontend request to the API permission check and determine whether the operation is a permitted manual check-in/check-out or a prohibited edit to asset details.
+
+Fix a false denial only if the action is already allowed by the stated policy. Do not grant general asset create/edit permissions. If the requested operation is actually an asset edit, preserve the denial and explain the conflict rather than silently changing the policy. Add focused tests for the relevant allowed and denied cases, run them, and report the outcome.
+
+
+PROMPT 10 - Fix Zone Manager report-download behavior
+
+Act as a senior Django and React developer. The Zone Manager role is not permitted to download reports.
+
+Trace the report-download request and correct any mismatch between the backend permission check and frontend behavior. Keep the download denied, show a clear permission message, and ensure the UI does not remain stuck after the denial.
+
+Do not broaden Zone Manager permissions. Preserve report access for authorized roles. Add focused tests, run relevant tests, and summarize the result.
+
+
+PROMPT 11 - Implement Plant Admin permissions
+
+Act as a senior Django REST Framework and React developer specializing in role-based access control. Inspect the existing role model, API permission checks, plant scoping, frontend, audit logging, and tests before changing code.
+
+Configure Plant Admin to access data only within the assigned plant and allow:
+- Viewing the dashboard and assets across that plant's zones.
+- Manually checking assets in and out.
+- Viewing and acknowledging alerts.
+- Creating and editing assets.
+- Deactivating and deleting assets.
+- Bulk asset import through CSV.
+- Managing readers and zones.
+- Downloading reports.
+- Managing users and assigning roles, except Super Admin.
+- Creating and editing custom roles and permissions only within authorized limits.
+- Viewing audit logs.
+
+Plant Admin must not access another plant's data, access Super Admin functionality, create/modify/assign the Super Admin role, grant Super Admin permissions through custom roles, or perform actions without permission.
+
+Enforce restrictions in backend APIs and querysets, not just the UI. Add focused tests for allowed actions, forbidden Super Admin operations, and cross-plant access. Run relevant tests and report changed files and results.
+
+
+PROMPT 12 - Show Plant Admin management pages
+
+Act as a senior React and Django developer. Plant Admin is intended to have the user-management, role-management, and audit-log capabilities specified in the current requirements.
+
+Diagnose why the Plant Admin frontend does not show the pages or controls for managing users and assigning roles, creating/editing roles and permissions, or viewing audit logs. Trace the `/api/me` permission data through frontend route guards, navigation, and page-level controls.
+
+Make the frontend reflect the effective permissions returned by the backend. Do not bypass server-side authorization or grant permissions solely to make a menu appear. Preserve other roles' UI. Add focused tests for the relevant visibility and access-denied behavior, run them, and report the results.
+
+
+PROMPT 13 - Restrict Plant Admin role editing
+
+Update the Plant Admin permission policy: Plant Admin must not create or edit roles or permissions. This requirement supersedes any earlier request that allowed those actions.
+
+Keep the other explicitly authorized Plant Admin capabilities, including managing users/assigning permitted roles and viewing audit logs. Ensure the role editor is hidden or unavailable in the frontend and that direct API requests are denied by the backend. Plant Admin must still be unable to assign Super Admin or grant Super Admin permissions.
+
+Add focused backend and frontend tests for the revised policy, run relevant tests, and summarize the result.
+
+
+PROMPT 14 - Implement database-driven permissions and account controls
+
+Act as a senior full-stack Django REST Framework, Django Channels, and React developer. Inspect existing models, API authorization, WebSocket routing, frontend permission handling, audit logging, and tests before implementation.
+
+Implement these requirements:
+- Store permission codes in the database; roles are sets of permissions.
+- Allow Super Admin to create custom roles through the UI and select permissions without a code change or redeploy.
+- Assign each user one or more zones. Restrict assets, alerts, movements, and reports to those zones in API querysets and actions.
+- Scope WebSocket groups and events by zone so users cannot receive updates for unassigned zones.
+- Deny API access by default unless an explicit permission is granted.
+- Provide `/api/me` with the user's effective permissions and zones. Use it for menus, controls, route guards, and an access-denied screen for forbidden direct URLs.
+- Audit create, update, delete, login, role-change, and permission-change events with actor, action, time, before/after values, and IP address. Allow authorized Super Admins and Plant Admins to view and filter audit logs, subject to the role policy.
+- Support user deactivation, forced password reset, and account lockout after five failed logins.
+
+Enforce security on the server, preserve existing behavior where it does not conflict, and avoid unrelated changes. Add focused tests for permissions, zone isolation, WebSocket scope, audit records, and account controls. Run relevant tests and report any requirements that need clarification.
+
+
+PROMPT 15 - Diagnose custom-role plant validation
+
+Act as a senior Django REST Framework developer. When a Super Admin creates a custom role, the API returns: `plant_id: A plant is required for the custom role.`
+
+Trace the request through the frontend, serializer, model validation, and role-creation rules. Determine whether custom roles are intended to be plant-scoped or global, and make validation and UI behavior consistent with that rule.
+
+Do not remove the plant requirement or create an unscoped role unless the product rules explicitly allow it. If the intended scope cannot be determined from the code or requirements, ask for clarification. Add a focused regression test for the valid and invalid cases, run it, and report the findings.
+
+
+PROMPT 16 - Implement the request authorization flow
+
+Act as a senior Django REST Framework and React developer. Implement and verify this request flow using the project's existing authentication and permission conventions:
+1. The user logs in and receives the expected authentication token or session.
+2. The frontend calls `/api/me` and builds navigation and controls from the effective permissions.
+3. Each API request is authenticated, checked for the required action permission, and scoped to the user's authorized data.
+4. An authorized action runs and its required audit entry is recorded.
+5. A refused request returns HTTP 403 and is logged as a denied action.
+
+Ensure this flow applies to direct API requests, not only frontend navigation. Preserve existing behavior for authorized users. Add focused tests for successful and denied requests, including scope and audit behavior; run them and report results.
+
+
+PROMPT 17 - Add an audit-log filter reset button
+
+Act as a senior React developer. Add a Reset/Clear Filters button to the audit-log page.
+
+When clicked, it must clear all active filter values, reset pagination to the first page, and refresh the results using the unfiltered query. It must not delete or modify audit records. Follow existing UI patterns and preserve filtering behavior. Add a focused test if the project has frontend tests, run the relevant validation, and report the result.
+
+
+PROMPT 18 - Use the required stack and PostgreSQL
+
+Act as a senior full-stack developer. Configure the project to use this required stack:
+- Python 3.11 or newer and Django 4.2 or newer in a supported version range.
+- Django REST Framework and Django Channels.
+- React using Vite or Create React App.
+- PostgreSQL as the application database, with Redis for required services.
+- Mosquitto or another MQTT broker.
+- Docker Compose to start the complete local stack with one command.
+- Environment variables for secrets and environment-specific configuration, with an `.env.example` containing placeholders only. Do not commit secrets.
+
+Inspect the current repository first. Replace SQLite as the runtime application database with PostgreSQL while preserving the existing SQLite file unless migration or removal is explicitly requested. Update dependencies, configuration, Compose, and documentation as needed. Validate the build and relevant tests, and report any data-migration steps separately.
+
+
+PROMPT 19 - Preserve existing role passwords securely
+
+Act as a senior Django developer. Configure the demo or role accounts to preserve their existing passwords if those passwords are already available through the project's approved local environment configuration.
+
+Do not guess, generate, reveal, log, or hardcode passwords. Do not print secret values in responses or commit them to source control. Read credentials only from environment variables or the existing secure configuration. If the existing passwords are unavailable, stop and tell me which environment variable names I need to set rather than inventing passwords.
+
+Verify that seeding does not overwrite existing passwords unexpectedly and report which variable names are required, not their values.
+
+
+PROMPT 20 - Set up PostgreSQL on Windows
+
+Act as a patient PostgreSQL and Django developer. PostgreSQL is installed on my Windows computer, and I want to use it for this project instead of SQLite.
+
+Inspect the project's Django database settings and provide or implement a step-by-step setup that matches them:
+- Check that the PostgreSQL service is running.
+- Create the application database and least-privilege login role.
+- Configure the required environment variables without exposing passwords.
+- Install or verify the correct Python driver.
+- Run Django migrations and verify the connection.
+- Explain how to create an administrator and run the relevant tests.
+
+Do not delete or overwrite `db.sqlite3`. Explain that SQLite data is not automatically copied to PostgreSQL and provide a separate safe migration plan if data transfer is needed. Use Windows PowerShell commands where commands are required.
+
+
+PROMPT 21 - Deploy the app with HTTPS, simulator, and ASGI
+
+Act as a senior deployment engineer. Inspect the repository's Dockerfile, Compose configuration, Django ASGI setup, simulator, environment variables, and deployment documentation.
+
+Help me meet these assignment requirements:
+- Provide a publicly accessible live URL served over HTTPS.
+- Run the reader simulator so the dashboard receives changing data when opened.
+- Put Nginx or the deployment platform's equivalent HTTPS/reverse-proxy service in front of Daphne or Uvicorn.
+- Do not use Django's development `runserver` in production.
+
+Implement the deployment configuration and document exact setup steps for the selected platform. Keep secrets in platform environment variables, use persistent/managed services for required data, and explain any platform limitation that requires an external service or code change. Do not claim a live deployment or successful test unless it was actually performed; finish with validation steps and results.

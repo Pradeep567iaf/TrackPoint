@@ -1,8 +1,19 @@
 from asgiref.sync import sync_to_async
 from channels.generic.websocket import AsyncJsonWebsocketConsumer
+from django.utils import timezone
+from rest_framework.exceptions import AuthenticationFailed
+from rest_framework_simplejwt.authentication import JWTAuthentication
+from rest_framework_simplejwt.exceptions import InvalidToken
 
 from tracking.rbac import user_can
 from tracking.scoping import is_plant_admin, is_super_admin, zones_for
+
+
+@sync_to_async
+def user_from_access_token(raw_token):
+    authenticator = JWTAuthentication()
+    token = authenticator.get_validated_token(raw_token)
+    return authenticator.get_user(token), int(token["exp"])
 
 
 @sync_to_async
@@ -40,6 +51,20 @@ def can_receive_dashboard_update(user_id, group):
 class DashboardConsumer(AsyncJsonWebsocketConsumer):
     async def connect(self):
         user = self.scope["user"]
+        offered_protocols = self.scope.get("subprotocols", [])
+        self.jwt_subprotocol = "jwt" in offered_protocols
+        self.token_expires_at = None
+        if self.jwt_subprotocol:
+            tokens = [protocol for protocol in offered_protocols if protocol != "jwt"]
+            if len(tokens) != 1:
+                await self.close(code=4401)
+                return
+            try:
+                user, self.token_expires_at = await user_from_access_token(tokens[0])
+            except (AuthenticationFailed, InvalidToken):
+                await self.close(code=4401)
+                return
+            self.scope["user"] = user
         if not user.is_authenticated:
             await self.close(code=4401)
             return
@@ -49,13 +74,22 @@ class DashboardConsumer(AsyncJsonWebsocketConsumer):
             return
         for group in self.groups:
             await self.channel_layer.group_add(group, self.channel_name)
-        await self.accept()
+        if self.jwt_subprotocol:
+            await self.accept(subprotocol="jwt")
+        else:
+            await self.accept()
 
     async def disconnect(self, close_code):
         for group in getattr(self, "groups", []):
             await self.channel_layer.group_discard(group, self.channel_name)
 
     async def dashboard_update(self, event):
+        if (
+            self.token_expires_at is not None
+            and timezone.now().timestamp() >= self.token_expires_at
+        ):
+            await self.close(code=4401)
+            return
         if not await can_receive_dashboard_update(
             self.scope["user"].pk,
             event.get("scope", ""),
